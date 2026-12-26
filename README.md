@@ -148,6 +148,12 @@ A **vulnerability advisory** describes a CVE for the teams that have to patch, w
 
 ![docs/6-vulnadv.png](docs/6-vulnadv.png)
 
+#### Weekly vulnerability summary
+
+A **weekly vulnerability summary** gives stakeholders a saved snapshot of published vulnerability advisories for a reporting period. **Products > Weekly vulnerability summaries** currently lists and opens saved summaries read-only. The pages show the stored assessment, review state and snapshot without rereading the source advisories. Creation, editing, review actions, AI drafting, MISP publication, email delivery and PDF export are not available from these pages. An approved review state does not mean the MISP event was published or an email was sent.
+
+Fresh installations include **Weekly vulnerability summary** in the product type list. On an existing installation, add that exact name under **Settings > Configuration > Products > Product types**; the installed list is not changed automatically. If `TAG_WVS` is missing, zsazsa uses the built-in local tag below. Settings saves preserve a custom `TAG_WVS` set in the configuration file, but there is no UI field to change it.
+
 #### Flash intel alert
 
 A **flash intel alert** is a short warning about one event that needs attention within the day.
@@ -970,6 +976,7 @@ Each record is one MISP event, with its data in a custom MISP object. The object
 | RFI | zsazsa-rfi |
 | Flash Intel Alert | zsazsa-flash-intel |
 | Vulnerability advisory | zsazsa-vea |
+| Weekly vulnerability summary | zsazsa-weekly-vulnerability-summary |
 | Daily briefing | zsazsa-daily-briefing |
 | Threat landscape report | zsazsa-threat-landscape-report, and a zsazsa-tlr-entry per event in its dataset |
 | Indicator feed | zsazsa-indicator-feed |
@@ -989,6 +996,7 @@ TAG_GIR          = zsazsa:type="gir"
 TAG_RFI          = zsazsa:type="rfi"
 TAG_FLASH_INTEL  = zsazsa:ctiproduct="flash-intel"
 TAG_VEA          = zsazsa:ctiproduct="vea"
+TAG_WVS          = zsazsa:ctiproduct="weekly-vulnerability-summary"
 TAG_BRIEFING     = zsazsa:ctiproduct="daily-briefing"
 TAG_TLR          = zsazsa:ctiproduct="threat-landscape-report"
 TAG_INDICATOR_FEED        = zsazsa:ctiproduct="indicator-feed"
@@ -997,7 +1005,7 @@ TAG_CAMPAIGN              = zsazsa:ctiproduct="campaign-profile"
 TAG_DETECTION_ENG         = zsazsa:ctiproduct="detection-eng-request"
 ```
 
-Every product and requirement page links to its MISP event's history.
+Product and requirement pages link to their MISP event's history, except for the current read-only weekly vulnerability summary page.
 
 A manual collection entry has a TLP tag, `zsazsa:source-type="manual"` and a local `zsazsa:source="<source-name>"` tag for its manual source. Galaxy scope tags are regular MISP tags, the description is a Markdown event report, and attachments are attachment attributes in the External analysis category.
 

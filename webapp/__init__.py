@@ -251,6 +251,7 @@ def create_app():
     from webapp.routes.collection_sources import bp as collection_sources_bp
     from webapp.routes.pipeline import bp as pipeline_bp
     from webapp.routes.setup_wizard import bp as setup_wizard_bp
+    from webapp.weekly_vulnerability_summary import bp as wvs_bp
 
     app.register_blueprint(dashboard_bp)
     app.register_blueprint(stakeholders_bp, url_prefix="/stakeholders")
@@ -268,6 +269,7 @@ def create_app():
     app.register_blueprint(threat_actor_profile_bp)
     app.register_blueprint(flash_intel_bp)
     app.register_blueprint(vea_bp)
+    app.register_blueprint(wvs_bp)
     app.register_blueprint(detection_eng_bp)
     app.register_blueprint(campaigns_bp)
     app.register_blueprint(daily_briefing_bp)

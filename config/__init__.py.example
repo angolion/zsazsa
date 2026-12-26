@@ -126,6 +126,7 @@ COLLECTION_SOURCES = _build_collection_sources()
 PRODUCT_TYPES = [
     'Flash intel alert',
     'Vulnerability advisory',
+    'Weekly vulnerability summary',
     'Threat actor profile',
     'Campaign profile',
     'Indicator feed',
@@ -197,6 +198,7 @@ TAG_RFI         = 'zsazsa:type="rfi"'
 # MISP context tags - product classification (serve as both type and product marker)
 TAG_FLASH_INTEL = 'zsazsa:ctiproduct="flash-intel"'
 TAG_VEA         = 'zsazsa:ctiproduct="vea"'
+TAG_WVS         = 'zsazsa:ctiproduct="weekly-vulnerability-summary"'
 TAG_BRIEFING    = 'zsazsa:ctiproduct="daily-briefing"'
 TAG_TLR         = 'zsazsa:ctiproduct="threat-landscape-report"'
 TAG_INDICATOR_FEED = 'zsazsa:ctiproduct="indicator-feed"'

@@ -41,6 +41,7 @@ _REPORT_IMPORT_MAX_MB = 200
 _CONFIG_FILE = _ROOT / "config" / "__init__.py"
 _BACKUP_FILE = _ROOT / "config" / "__init__.py.backup"
 _PROMPTS_DIR = _ROOT / "zsazsaprompts"
+_DEFAULT_WVS_TAG = 'zsazsa:ctiproduct="weekly-vulnerability-summary"'
 
 # CTI products that can be linked to a Flowintel case template per instance.
 FLOWINTEL_CASE_TEMPLATE_PRODUCTS = [
@@ -280,6 +281,7 @@ def _read() -> dict:
         "TAG_RFI": _config.TAG_RFI,
         "TAG_FLASH_INTEL": _config.TAG_FLASH_INTEL,
         "TAG_VEA": _config.TAG_VEA,
+        "TAG_WVS": _wvs_tag_or_default(getattr(_config, "TAG_WVS", "")),
         "TAG_BRIEFING": _config.TAG_BRIEFING,
         "TAG_TLR": getattr(_config, "TAG_TLR", 'zsazsa:ctiproduct="threat-landscape-report"'),
         "TAG_THREAT_ACTOR_PROFILE": getattr(_config, "TAG_THREAT_ACTOR_PROFILE",
@@ -341,6 +343,10 @@ def _read() -> dict:
         "BRAND_LOGO": getattr(_config, "BRAND_LOGO", ""),
         "THEME": getattr(_config, "THEME", "overmind"),
     }
+
+
+def _wvs_tag_or_default(tag: str | None) -> str:
+    return tag if tag and tag.strip() else _DEFAULT_WVS_TAG
 
 
 def _form_tag(name: str) -> str:
@@ -712,6 +718,7 @@ TAG_RFI         = {values['TAG_RFI']!r}
 # MISP context tags - product classification (serve as both type and product marker)
 TAG_FLASH_INTEL = {values['TAG_FLASH_INTEL']!r}
 TAG_VEA         = {values['TAG_VEA']!r}
+TAG_WVS         = {values['TAG_WVS']!r}
 TAG_BRIEFING    = {values['TAG_BRIEFING']!r}
 TAG_TLR         = {values['TAG_TLR']!r}
 TAG_INDICATOR_FEED = {values['TAG_INDICATOR_FEED']!r}
@@ -980,6 +987,7 @@ def index():
             "TAG_RFI": _form_tag("TAG_RFI"),
             "TAG_FLASH_INTEL": _form_tag("TAG_FLASH_INTEL"),
             "TAG_VEA": _form_tag("TAG_VEA"),
+            "TAG_WVS": _wvs_tag_or_default(_form_tag("TAG_WVS")),
             "TAG_BRIEFING": _form_tag("TAG_BRIEFING"),
             "TAG_TLR": _form_tag("TAG_TLR"),
             "TAG_THREAT_ACTOR_PROFILE": _form_tag("TAG_THREAT_ACTOR_PROFILE"),

@@ -360,6 +360,8 @@ def record_title(info: str) -> str:
 _PRODUCT_TYPES = {
     "Flash intel alert": ("TAG_FLASH_INTEL", "flash-intel", "flash_intel.detail", "flash_intel.review"),
     "Vulnerability advisory": ("TAG_VEA", "vea", "vea.detail", "vea.review"),
+    "Weekly vulnerability summary": ("TAG_WVS", "weekly-vulnerability-summary",
+                                     "weekly_vulnerability_summary.detail", "weekly_vulnerability_summary.review"),
     "Daily threat briefing": ("TAG_BRIEFING", "daily-briefing", "daily_briefing.detail", "daily_briefing.list_briefings"),
     "Threat landscape report": ("TAG_TLR", "threat-landscape-report", "threat_landscape.detail",
                                 "threat_landscape.review"),
