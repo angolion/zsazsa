@@ -7378,6 +7378,10 @@ def _write_der(event, data):
     der = _der_ns(refreshed)
     _write_product_report(misp, uuid, der_id, render_der_markdown(der, der_id), _product_reports(refreshed, "DER-"))
     _retag_product_sources("detection-eng-request", before, _sources_of(der), _der_source_uuids)
+    # The write unpublished it in MISP. publish_der publishes an approval; a
+    # request approved before, such as one moved to In Dev, is published here.
+    if old_review_state == new_review_state == DER_REVIEW_APPROVED:
+        publish_event(misp, uuid, f"DER {der_id} again after its change")
     return der
 
 
@@ -8199,6 +8203,15 @@ TLR_NEXT_STATES = {
 # Once approved, a report reads as it was signed off: changing it means sending
 # it back to draft first.
 TLR_LOCKED_STATES = (TLR_REVIEW_APPROVED, TLR_REVIEW_PUBLISHED)
+# A report's workflow state in MISP: ongoing from review until it is published,
+# as an alert or an advisory in review is.
+_TLR_WORKFLOW_STATES = {
+    TLR_REVIEW_DRAFT: "draft",
+    TLR_REVIEW_INTERNAL: "ongoing",
+    TLR_REVIEW_STAKEHOLDER: "ongoing",
+    TLR_REVIEW_APPROVED: "ongoing",
+    TLR_REVIEW_PUBLISHED: "complete",
+}
 
 
 # Form field, label and icon of the actor categories under trending threat actors.
@@ -8643,6 +8656,7 @@ def _move_tlr(misp, event, state, comment):
     elif state == TLR_REVIEW_DRAFT:
         changes["approved_by"] = ""
     _rewrite_tlr(misp, event, changes)
+    tagger.set_workflow_state(misp, event, _TLR_WORKFLOW_STATES[state])
 
 
 def set_tlr_tlp(uuid, tlp):
@@ -8670,7 +8684,6 @@ def publish_tlr(uuid):
     misp = _misp()
     event = _tlr_event(uuid)
     _move_tlr(misp, event, TLR_REVIEW_PUBLISHED, "")
-    tagger.set_workflow_state(misp, event, "complete")
     return publish_event(misp, event, f"threat landscape report {uuid}")
 
 
