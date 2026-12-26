@@ -27,6 +27,7 @@
 - The relevance of a threat landscape report's sources goes from very high to very low, as on Data collection and for campaigns.
 - A threat landscape report is never below the TLP of the strictest source in its analysis.
 - **Draft with AI** on a threat landscape report reads its sources as they were triaged, duplicates once, instead of the events' galaxy tags.
+- A threat landscape report in review or approved is ongoing in MISP.
 
 ### Fixed
 
@@ -34,6 +35,7 @@
 - An alert, advisory or detection engineering request submitted for review when it is written, or from its edit page, is ongoing in MISP instead of staying a draft.
 - A record or product MISP accepts only in part is deleted again.
 - A published threat landscape report is marked complete in MISP, like the other products.
+- An approved detection engineering request stays published in MISP when its status or draft rule changes.
 - Briefings and advisories the analyser drafts name the analyser as their creator.
 - The Products and Statistics pages say when MISP could not be searched, instead of showing no products.
 - An indicator feed answers 503 when MISP cannot be read and there is no cached copy.
@@ -81,6 +83,8 @@
 - `zsazsa-tlr-entry` also has the source's TLP, its CVEs and the imported threat report it is from (`tlp`, `cves`, `report-uuid`), as they were when it was added. For a report's older sources these are read from the collection cache while it still has their events. Nothing needs doing.
 - A threat landscape report made before whose TLP is below that of a source in its analysis cannot be approved or published until its TLP is raised. Saving its form raises it.
 - `threat_landscape_trends.md` reads the triage of a report's sources. If you changed it on the Prompts tab, or keep your own copy as a Docker installation does, take its new version.
+- A threat landscape report in review or approved becomes `workflow:state="ongoing"` at its next move.
+- An approved detection engineering request left unpublished by a status change is published again at its next change.
 
 ## 1.0.11
 

@@ -5,6 +5,7 @@ each step logged with who, when and why; only an approved report is published,
 and approving takes MISP publish rights, an audience and a TLP no lower than
 that of its strictest source, which saving the form keeps it at. Once approved
 it cannot be changed until it is sent back to draft. A published report takes dated corrections.
+In MISP it is a draft, ongoing from review to approval, and complete once published.
 Its dataset annex and its ATT&CK Navigator layer are built from the events left
 in the analysis, and the layer is marked with the report's TLP. MISP is patched out.
 
@@ -151,6 +152,9 @@ class StoredReview(unittest.TestCase):
         obj = self.misp.update_object.call_args.args[0]
         return misp_store._tlr_ns(SimpleNamespace(uuid=UUID, objects=[obj], published=False, date=None))
 
+    def workflow_states(self):
+        return [c.args[1] for c in self.misp.tag.call_args_list if c.args[1].startswith("workflow:state=")]
+
     def test_approving_logs_the_step_and_who_approved(self):
         misp_store.set_tlr_state(UUID, "approved", "Fine by me")
         tlr = self.stored()
@@ -169,6 +173,24 @@ class StoredReview(unittest.TestCase):
         self.event.objects = [approved]
         misp_store.set_tlr_state(UUID, "draft", "One chart is wrong")
         self.assertEqual(self.stored().approved_by, "")
+
+    def test_a_report_in_review_or_approved_is_ongoing_in_misp(self):
+        """It stayed a draft in MISP until it was published, while an alert or
+        an advisory in review is ongoing."""
+        for state in ("internal-review", "stakeholder-review", "approved"):
+            with self.subTest(state):
+                self.misp.tag.reset_mock()
+                misp_store.set_tlr_state(UUID, state)
+                self.assertEqual(self.workflow_states(), ['workflow:state="ongoing"'])
+
+    def test_back_to_draft_is_a_draft_in_misp(self):
+        misp_store.set_tlr_state(UUID, "draft", "One chart is wrong")
+        self.assertEqual(self.workflow_states(), ['workflow:state="draft"'])
+
+    def test_a_published_report_is_complete_and_published(self):
+        misp_store.publish_tlr(UUID)
+        self.assertEqual(self.workflow_states(), ['workflow:state="complete"'])
+        self.misp.publish.assert_called_once_with(self.event, alert=False)
 
     def test_a_correction_is_kept_and_the_event_published_again(self):
         misp_store.add_tlr_correction(UUID, "The second chart counted July twice.")
