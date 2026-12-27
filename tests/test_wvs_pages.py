@@ -22,11 +22,11 @@ PREFIX = "/products/weekly-vulnerability-summary"
 EVENT_UUID = "0c1d6a8e-61b4-4f0b-9a55-1f4f1d2f0a01"
 
 
-def _event(**fields):
+def _event(event_uuid=EVENT_UUID, **fields):
     obj = store._object(_data(**fields))
     summary = store._read_object(obj)
     event = MISPEvent()
-    event.uuid = EVENT_UUID
+    event.uuid = event_uuid
     event.info = store._info(summary)
     event.add_object(obj)
     for tag in [TAG, *store._tags(summary)]:
@@ -167,10 +167,11 @@ class WVSPages(unittest.TestCase):
         icon = BeautifulSoup(macro("Weekly vulnerability summary"), "html.parser").find("i")
         self.assertIn("fa-calendar-week", icon["class"])
 
-    def list_page(self, events, status=200):
+    def list_page(self, events, status=200, query=None):
+        self.misp.search.reset_mock()
         self.misp.search.side_effect = None
         self.misp.search.return_value = events
-        response = self.client.get(f"{PREFIX}/")
+        response = self.client.get(f"{PREFIX}/", query_string=query)
         self.assertEqual(response.status_code, status)
         self.misp.search.assert_called_once_with(
             tags=[TAG], page=1, limit=misp_store._SEARCH_PAGE_SIZE, pythonify=True,
@@ -179,13 +180,88 @@ class WVSPages(unittest.TestCase):
 
     def test_list_renders_stored_fields_as_text(self):
         page = self.list_page([_event(title="<script>synthetic title</script>", review_state="pending-review")])
-        row = page.select_one(".product-table tbody tr")
+        row = page.select_one(".product-table tbody tr:not(.lane-head)")
         for field in ("WVS-001", "<script>synthetic title</script>", "SOC", "2026-12-07 – 2026-12-13",
                       "TLP:AMBER+STRICT", "pending review"):
             self.assertIn(field, row.get_text(" ", strip=True))
         self.assertIsNone(row.find("script"))
         self.assertIsNone(row.find("form"))
         self.assertEqual(row.find("a", string="WVS-001")["href"], f"{PREFIX}/{EVENT_UUID}")
+
+    def test_list_filters_search_case_insensitive_id_and_title_substrings(self):
+        events = [
+            _event("00000000-0000-4000-8000-000000000012", wvs_id="WVS-012", title="Gateway advisories"),
+            _event("00000000-0000-4000-8000-000000000011", wvs_id="WVS-011", title="Network changes"),
+        ]
+        by_id = self.list_page(events, query={"q": "  wvs-012  "})
+        self.assertEqual([a.get_text(strip=True) for a in by_id.select(".product-table tbody tr:not(.lane-head) th a")],
+                         ["WVS-012"])
+        by_title = self.list_page(events, query={"q": "  GATEWAY  "})
+        self.assertEqual([a.get_text(strip=True) for a in by_title.select(".product-table tbody tr:not(.lane-head) th a")],
+                         ["WVS-012"])
+
+    def test_list_query_is_escaped_and_unmatched_filters_are_empty(self):
+        page = self.list_page([_event(title="Safe title")], query={"q": '<script>alert("x")</script>'})
+        self.assertIn("No weekly vulnerability summaries match these filters.", page.get_text())
+        self.assertEqual(page.select_one('input[name="q"]')["value"], '<script>alert("x")</script>')
+        self.assertFalse(any('alert("x")' in script.get_text() for script in page.find_all("script")))
+        self.assertNotIn('<script>alert("x")</script>', str(page))
+
+    def test_list_filter_controls_and_clear_link_use_native_values(self):
+        page = self.list_page([_event()], query={"state": "draft", "tlp": "AMBER+STRICT", "audience": "SOC"})
+        self.assertIsNotNone(page.select_one('input[name="q"]'))
+        for name, value in (("state", "draft"), ("tlp", "AMBER+STRICT"), ("audience", "SOC")):
+            self.assertIsNotNone(page.select_one(f'select[name="{name}"] option[selected][value="{value}"]'))
+        clear = page.select_one(f'form.list-filters a[href="{PREFIX}/"]')
+        self.assertIsNotNone(clear)
+
+    def test_list_state_tlp_and_audience_filters_combine_exactly(self):
+        events = [
+            _event("00000000-0000-4000-8000-000000000014", wvs_id="WVS-014", title="Matching strict SOC",
+                   review_state="draft", tlp="amber+strict", audience="SOC, Threat Hunting"),
+            _event("00000000-0000-4000-8000-000000000013", wvs_id="WVS-013", title="Wrong state",
+                   review_state="pending-review", tlp="amber+strict", audience="SOC, Threat Hunting"),
+            _event("00000000-0000-4000-8000-000000000012", wvs_id="WVS-012", title="Wrong TLP",
+                   review_state="draft", tlp="red", audience="SOC"),
+            _event("00000000-0000-4000-8000-000000000011", wvs_id="WVS-011", title="Wrong audience",
+                   review_state="draft", tlp="amber+strict", audience="Threat Hunting"),
+        ]
+        page = self.list_page(events, query={"state": "draft", "tlp": "AMBER+STRICT", "audience": "SOC"})
+        self.assertEqual([a.get_text(strip=True) for a in page.select(".product-table tbody tr:not(.lane-head) th a")],
+                         ["WVS-014"])
+        empty = self.list_page(events, query={"state": "approved", "tlp": "AMBER+STRICT", "audience": "SOC"})
+        self.assertIn("No weekly vulnerability summaries match these filters.", empty.get_text())
+
+    def test_list_uses_ordered_review_lanes_counts_and_rejected_closed_state(self):
+        events = [
+            _event("00000000-0000-4000-8000-000000000014", wvs_id="WVS-014", review_state="rejected"),
+            _event("00000000-0000-4000-8000-000000000013", wvs_id="WVS-013", review_state="approved",
+                   approved_by="reviewer@example.org"),
+            _event("00000000-0000-4000-8000-000000000012", wvs_id="WVS-012", review_state="draft"),
+            _event("00000000-0000-4000-8000-000000000011", wvs_id="WVS-011", review_state="pending-review"),
+        ]
+        page = self.list_page(events)
+        lanes = page.select(".product-table tbody[data-lane]")
+        self.assertEqual([lane["data-lane"] for lane in lanes],
+                         ["pending-review", "draft", "approved", "rejected"])
+        self.assertEqual([len(lane.select(":scope > tr:not(.lane-head)")) for lane in lanes], [1, 1, 1, 1])
+        self.assertEqual([lane.select_one(".lane-count").get_text(strip=True).split()[0] for lane in lanes],
+                         ["1", "1", "1", "1"])
+        self.assertIn("lane-closed", lanes[-1].get("class", []))
+        self.assertEqual(lanes[-1].select_one(".lane-toggle")["aria-expanded"], "false")
+        self.assertEqual([link.get_text(strip=True) for link in page.select(".product-table tbody tr:not(.lane-head) th a")],
+                         ["WVS-011", "WVS-012", "WVS-013", "WVS-014"])
+        rejected = self.list_page(events, query={"state": "rejected"})
+        rejected_lane = rejected.select_one('tbody[data-lane="rejected"]')
+        self.assertNotIn("lane-closed", rejected_lane.get("class", []))
+        self.assertEqual(rejected_lane.select_one(".lane-toggle")["aria-expanded"], "true")
+        self.assertEqual(len(rejected.select('tbody[data-lane="rejected"] tr:not(.lane-head)')), 1)
+
+    def test_list_links_and_stale_indicator_are_preserved(self):
+        page = self.list_page([_event(wvs_id="WVS-021", title="Stale assessment", assessment_stale=True)])
+        row = page.select_one(".product-table tbody tr:not(.lane-head)")
+        self.assertEqual(row.select_one("th a")["href"], f"{PREFIX}/{EVENT_UUID}")
+        self.assertIsNotNone(row.select_one('.badge.bg-warning'))
 
     def assert_wvs_menu_link(self, page, nav, *, active):
         link = page.select_one(f'{nav} a[href="{PREFIX}/"]')
