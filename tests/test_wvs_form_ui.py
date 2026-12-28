@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 from unittest import mock
 
 from bs4 import BeautifulSoup
+from flask import url_for
 from werkzeug.datastructures import MultiDict
 
 import config
@@ -14,7 +15,30 @@ from tests import test_wvs_pages
 from tests.test_wvs_pages import EVENT_UUID, PREFIX
 from tests.test_wvs_snapshot import _sample
 from webapp.models import STAKEHOLDER_ROLES, TLP_LEVELS
-from webapp.weekly_vulnerability_summary import aggregation, routes, store
+from webapp.weekly_vulnerability_summary import aggregation, routes, snapshot, store
+
+
+NO_ADVISORIES_ASSESSMENT = (
+    "No Vulnerability Advisories eligible for inclusion in this summary were published during the reporting period. "
+    "This does not indicate an absence of vulnerabilities or exploitation activity within the wider threat environment."
+)
+MARKDOWN_FIELD_DEFINITION = "window.zsazsaMarkdownField = function"
+MARKDOWN_FIELD_INITIALIZER = (
+    "document.querySelectorAll('textarea[data-markdown]').forEach(window.zsazsaMarkdownField);"
+)
+MARKDOWN_ASSESSMENT_SOURCE = (
+    "## Findings\n\n"
+    "- **Raw** Markdown & <b>HTML-like text</b>\n"
+    "</textarea><img id=\"wvs-markdown-source-injection\" src=x>\n"
+    "> Preserve this line"
+)
+
+
+def _empty_sample():
+    return dict(
+        _sample(), advisories=[], vulnerabilities=[], statistics=snapshot.statistics([], []),
+        inventory={"status": "disabled", "matched_cve_count": None, "matches": []},
+    )
 
 
 class WVSFormUI(unittest.TestCase):
@@ -48,6 +72,33 @@ class WVSFormUI(unittest.TestCase):
     def assert_no_misp_io(self):
         self.assertEqual(self.pages.misp.mock_calls, [])
 
+    def assessment_editor(self, page):
+        editor = page.select_one('#step-assessment textarea[name="executive_assessment"]')
+        self.assertIsNotNone(editor)
+        self.assertFalse(editor.has_attr("disabled"))
+        self.assertFalse(editor.has_attr("readonly"))
+        return editor
+
+    def assert_markdown_assessment_editor(self, page):
+        editors = page.select('textarea[name="executive_assessment"]')
+        self.assertEqual(len(editors), 1)
+        editor = editors[0]
+        self.assertEqual(editor.get("id"), "wvs-executive-assessment")
+        self.assertIsNotNone(editor.find_parent(id="step-assessment"))
+        self.assertTrue(editor.has_attr("data-markdown"))
+        self.assertFalse(editor.has_attr("disabled"))
+        self.assertFalse(editor.has_attr("readonly"))
+        initializers = [
+            script for script in page.find_all("script")
+            if MARKDOWN_FIELD_INITIALIZER in script.decode_contents()
+        ]
+        self.assertEqual(len(initializers), 1)
+        self.assertIn(MARKDOWN_FIELD_DEFINITION, initializers[0].decode_contents())
+        self.assertTrue(any(
+            script is initializers[0] for script in editor.find_all_next("script")
+        ))
+        return editor
+
     def assert_form_contract(self, page, *, editing):
         nav = page.select_one(".form-steps")
         self.assertIsNotNone(nav)
@@ -72,6 +123,129 @@ class WVSFormUI(unittest.TestCase):
         self.assertTrue(form.has_attr("data-unsaved-warning"))
         revision = form.select_one('input[type="hidden"][name="revision"]')
         self.assertEqual(revision is not None, editing)
+
+    def saved_dataset_page(self, data, start, end, tlp, **event_fields):
+        snapshot.validate(data)
+        summary = store._wvs_ns(test_wvs_pages._event(
+            snapshot=data, period_start=start, period_end=end, tlp=tlp, **event_fields,
+        ))
+        with mock.patch.object(store, "get_wvs", return_value=summary), \
+             mock.patch.object(aggregation, "build_snapshot") as build, \
+             mock.patch.object(store, "create_draft") as create_draft, \
+             mock.patch.object(store, "refresh_draft") as refresh_draft, \
+             mock.patch.object(store, "update_draft") as update_draft:
+            page = self.form_page(f"{PREFIX}/{EVENT_UUID}/edit")
+        build.assert_not_called()
+        for write in (create_draft, refresh_draft, update_draft):
+            write.assert_not_called()
+        self.assert_no_misp_io()
+        return page
+
+    def generated_dataset_page(self, data, start, end, tlp, *, token=None, assessment=""):
+        snapshot.validate(data)
+        actor = "analyst@example.org"
+        form = {
+            "action": "generate", "title": "Weekly report", "author": "CTI Team",
+            "period_start": start.isoformat(), "period_end": end.isoformat(), "tlp": tlp,
+            "audience": ["SOC"], "executive_assessment": assessment,
+        }
+        if token is not None:
+            form["snapshot_token"] = token
+        with mock.patch.object(aggregation, "build_snapshot", return_value=data) as build, \
+             mock.patch.object(store, "create_draft") as create_draft, \
+             mock.patch.object(store, "refresh_draft") as refresh_draft, \
+             mock.patch.object(store, "update_draft") as update_draft, \
+             mock.patch.object(store, "_actor", return_value=actor):
+            if token is None:
+                self.form_page(f"{PREFIX}/new")
+                build.assert_not_called()
+            form["csrf_token"] = self.csrf_token()
+            response = self.client.post(f"{PREFIX}/new", data=form)
+        self.assertEqual(response.status_code, 200)
+        build.assert_called_once_with(start, end, tlp)
+        for write in (create_draft, refresh_draft, update_draft):
+            write.assert_not_called()
+        self.assert_no_misp_io()
+        return response, BeautifulSoup(response.data, "html.parser")
+
+    def regenerate_dataset_page(self, page, data, start, end, tlp, assessment):
+        token = page.select_one('input[type="hidden"][name="snapshot_token"]')["value"]
+        return self.generated_dataset_page(
+            data, start, end, tlp, token=token, assessment=assessment,
+        )
+
+    def assert_dataset(self, page, data, start, end, tlp):
+        dataset = page.select_one("#step-dataset div#wvs-dataset")
+        self.assertIsNotNone(dataset)
+        self.assertEqual(dataset.select("input, select, textarea, button, form"), [])
+        stats = data["statistics"]
+        keys = ("advisory_count", "unique_cve_count", "active_or_kev_count", "affected_product_count")
+        self.assertEqual([b.get_text(strip=True) for b in dataset.select(".record-kpi b")],
+                         [str(stats[key]) for key in keys])
+        capture = dataset.select_one("time")
+        self.assertIsNotNone(capture)
+        self.assertEqual(capture.get("datetime"), data["generated_at"])
+        self.assertEqual(capture.get_text(strip=True), data["generated_at"])
+        text = dataset.get_text(" ", strip=True)
+        for value in (start.isoformat(), end.isoformat(), tlp.upper()):
+            self.assertIn(value, text)
+        if data["advisories"]:
+            self.assertNotIn("No eligible advisories", text)
+        else:
+            self.assertIn("No eligible advisories", text)
+
+        rows = data["vulnerabilities"]
+        legends = dataset.select(".chart-legend")
+        register = dataset.select_one("table#wvs-register")
+        if not rows:
+            self.assertEqual(legends, [])
+            self.assertIsNone(register)
+            return dataset
+        self.assertIn(f"Active exploitation: {stats['actively_exploited_count']}", text)
+        self.assertIn(f"CISA KEV-listed: {stats['kev_listed_count']}", text)
+        self.assertIsNotNone(register)
+        self.assertEqual(len(legends), 2)
+        distributions = (
+            ("severity_distribution", snapshot.SEVERITIES),
+            ("exploitation_distribution", snapshot.EXPLOITATION),
+        )
+        for legend, (key, categories) in zip(legends, distributions):
+            self.assertEqual([count.get_text(strip=True) for count in legend.select("strong")],
+                             [str(stats[key].get(label, 0)) for label in categories])
+            text = legend.get_text(" ", strip=True)
+            for label in categories:
+                self.assertIn(label, text)
+
+        sources = {source["uuid"]: source for source in data["advisories"]}
+        body_rows = register.select("tbody tr")
+        self.assertEqual(len(body_rows), len(rows))
+        with self.pages.app.test_request_context():
+            for row, body_row in zip(rows, body_rows):
+                cells = body_row.find_all(["th", "td"], recursive=False)
+                self.assertEqual(len(cells), 8)
+                kev = {True: "Yes", False: "No", None: "Unknown"}[row["cisa_kev"]]
+                expected = (
+                    row["cve_id"], str(row["cvss"]) if row["cvss"] is not None else "Unknown",
+                    row["severity"], row["exploitation"], kev,
+                    ", ".join(row["affected_products"]) or "Unknown",
+                    ", ".join(row["weaknesses"]) or "Unknown",
+                )
+                self.assertEqual([cell.get_text(" ", strip=True) for cell in cells[:7]], list(expected))
+                authority = sources[row["authoritative_advisory_id"]]
+                links = cells[7].select("a[href]")
+                self.assertCountEqual(
+                    [link["href"] for link in links],
+                    [url_for("vea.detail", id=uid) for uid in row["advisory_ids"]],
+                )
+                badge = cells[7].select_one(".badge")
+                self.assertIsNotNone(badge)
+                self.assertEqual(badge.get_text(strip=True), "Authoritative")
+                authority_link = badge.find_next_sibling("a")
+                self.assertIsNotNone(authority_link)
+                self.assertEqual(authority_link["href"], url_for("vea.detail", id=authority["uuid"]))
+                self.assertIn(authority["vea_id"] or authority["uuid"],
+                              authority_link.get_text(" ", strip=True))
+        return dataset
 
     def test_period_presets_cover_monday_sunday_and_year_crossover(self):
         sunday = date(2027, 1, 3)
@@ -109,6 +283,7 @@ class WVSFormUI(unittest.TestCase):
 
     def test_new_form_exposes_period_presets_and_defaults_to_previous_week(self):
         page = self.form_page(f"{PREFIX}/new")
+        self.assertNotIn(NO_ADVISORIES_ASSESSMENT, self.assessment_editor(page).get_text())
         preset = page.select_one("select#period-preset")
         self.assertIsNotNone(preset)
         options = {option.get("value"): option for option in preset.select("option")}
@@ -250,7 +425,248 @@ class WVSFormUI(unittest.TestCase):
         create_draft.assert_not_called()
         self.assert_no_misp_io()
 
+    def test_first_empty_generation_with_blank_assessment_uses_default(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        page = self.generated_dataset_page(_empty_sample(), start, end, tlp)[1]
+        self.assertEqual(self.assessment_editor(page).get_text(), NO_ADVISORIES_ASSESSMENT)
+
+    def test_saved_empty_draft_without_assessment_uses_default(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        page = self.saved_dataset_page(
+            _empty_sample(), start, end, tlp, executive_assessment="",
+        )
+        self.assertEqual(self.assessment_editor(page).get_text(), NO_ADVISORIES_ASSESSMENT)
+
+    def test_saved_nonblank_assessment_precedes_default_and_escapes_textarea(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        assessment = '</textarea><img id="wvs-saved-assessment-injection" src=x>'
+        page = self.saved_dataset_page(
+            _empty_sample(), start, end, tlp, executive_assessment=assessment,
+        )
+        self.assertEqual(self.assessment_editor(page).get_text(), assessment)
+        self.assertIsNone(page.select_one("#wvs-saved-assessment-injection"))
+
+    def test_markdown_assessment_editor_integrates_editable_forms_only(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        new_page = self.form_page(f"{PREFIX}/new")
+        self.assert_markdown_assessment_editor(new_page)
+
+        assessment = "Saved **assessment**\n\n- Keep <this> as source"
+        saved_page = self.saved_dataset_page(
+            _sample(), start, end, tlp, executive_assessment=assessment,
+        )
+        editor = self.assert_markdown_assessment_editor(saved_page)
+        self.assertEqual(editor.get_text(), assessment)
+
+        summary = store._wvs_ns(test_wvs_pages._event(
+            snapshot=_sample(), executive_assessment=assessment,
+        ))
+        with mock.patch.object(store, "get_wvs", return_value=summary):
+            detail = self.form_page(f"{PREFIX}/{EVENT_UUID}")
+        self.assertIsNone(detail.select_one('textarea[name="executive_assessment"]'))
+        self.assertNotIn(MARKDOWN_FIELD_DEFINITION, str(detail))
+        self.assertNotIn(MARKDOWN_FIELD_INITIALIZER, str(detail))
+        self.assert_no_misp_io()
+
+    def test_generation_round_trips_raw_multiline_markdown_assessment(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        response, page = self.generated_dataset_page(
+            _sample(), start, end, tlp, assessment=MARKDOWN_ASSESSMENT_SOURCE,
+        )
+        editor = self.assert_markdown_assessment_editor(page)
+        self.assertEqual(editor.get_text(), MARKDOWN_ASSESSMENT_SOURCE)
+        self.assertIsNone(page.select_one("#wvs-markdown-source-injection"))
+        self.assertNotIn(b'<img id="wvs-markdown-source-injection"', response.data)
+
+    def test_empty_to_empty_regeneration_preserves_explicit_clear(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        page = self.generated_dataset_page(_empty_sample(), start, end, tlp)[1]
+        self.assertEqual(self.assessment_editor(page).get_text(), NO_ADVISORIES_ASSESSMENT)
+        page = self.regenerate_dataset_page(page, _empty_sample(), start, end, tlp, "")[1]
+        self.assertEqual(self.assessment_editor(page).get_text(), "")
+
+    def test_empty_to_nonempty_regeneration_preserves_analyst_assessment(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        page = self.generated_dataset_page(_empty_sample(), start, end, tlp)[1]
+        assessment = 'Analyst </textarea><img id="wvs-posted-assessment-injection" src=x>'
+        page = self.regenerate_dataset_page(page, _sample(), start, end, tlp, assessment)[1]
+        self.assertEqual(self.assessment_editor(page).get_text(), assessment)
+        self.assertIsNone(page.select_one("#wvs-posted-assessment-injection"))
+
+    def test_empty_to_nonempty_regeneration_retains_default_with_review_cue(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        page = self.generated_dataset_page(_empty_sample(), start, end, tlp)[1]
+        page = self.regenerate_dataset_page(
+            page, _sample(), start, end, tlp, NO_ADVISORIES_ASSESSMENT,
+        )[1]
+        self.assertEqual(self.assessment_editor(page).get_text(), NO_ADVISORIES_ASSESSMENT)
+        section = page.select_one("#step-assessment")
+        cue = section.find(string=lambda text: text and "review" in text.lower())
+        self.assertIsNotNone(cue)
+        self.assertIsNone(cue.find_parent(hidden=True))
+
+    def test_nonempty_to_empty_regeneration_with_blank_assessment_gets_suggestion(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        page = self.generated_dataset_page(_sample(), start, end, tlp)[1]
+        page = self.regenerate_dataset_page(page, _empty_sample(), start, end, tlp, "")[1]
+        self.assertEqual(self.assessment_editor(page).get_text(), NO_ADVISORIES_ASSESSMENT)
+
+    def test_assessment_cleared_marker_round_trip(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        empty = _empty_sample()
+        initial_form = self.form_page(f"{PREFIX}/new")
+        page = self.generated_dataset_page(empty, start, end, tlp)[1]
+        self.assertEqual(self.assessment_editor(page).get_text(), NO_ADVISORIES_ASSESSMENT)
+        for initial_page in (initial_form, page):
+            self.assert_markdown_assessment_editor(initial_page)
+            markers = initial_page.select('input[name="assessment_cleared"]')
+            self.assertTrue(all(marker.has_attr("disabled") for marker in markers))
+
+        page = self.regenerate_dataset_page(
+            page, _sample(), start, end, tlp, NO_ADVISORIES_ASSESSMENT,
+        )[1]
+        self.assertEqual(self.assessment_editor(page).get_text(), NO_ADVISORIES_ASSESSMENT)
+        token = page.select_one('input[type="hidden"][name="snapshot_token"]')["value"]
+        form = {
+            "action": "generate", "title": "Weekly report", "author": "CTI Team",
+            "period_start": start.isoformat(), "period_end": end.isoformat(), "tlp": tlp,
+            "audience": ["SOC"], "snapshot_token": token, "executive_assessment": "",
+            "assessment_cleared": "1", "csrf_token": self.csrf_token(),
+        }
+        with mock.patch.object(aggregation, "build_snapshot", return_value=empty) as build, \
+             mock.patch.object(store, "create_draft") as create_draft, \
+             mock.patch.object(store, "refresh_draft") as refresh_draft, \
+             mock.patch.object(store, "update_draft") as update_draft, \
+             mock.patch.object(store, "_actor", return_value="analyst@example.org"):
+            response = self.client.post(f"{PREFIX}/new", data=form)
+        self.assertEqual(response.status_code, 200)
+        page = BeautifulSoup(response.data, "html.parser")
+        self.assertEqual(self.assessment_editor(page).get_text(), "")
+        self.assert_markdown_assessment_editor(page)
+        marker = page.select_one('input[type="hidden"][name="assessment_cleared"][value="1"]')
+        self.assertIsNotNone(marker)
+        self.assertFalse(marker.has_attr("disabled"))
+        build.assert_called_once_with(start, end, tlp)
+        for write in (create_draft, refresh_draft, update_draft):
+            write.assert_not_called()
+        self.assert_no_misp_io()
+
+    def test_saved_and_generated_dataset_summary_and_register(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        data = _sample()
+        first_uuid = data["advisories"][0]["uuid"]
+        second_uuid = "198397b8-9888-4ec6-9d0b-a50f3939f2a6"
+        second = dict(data["advisories"][0], uuid=second_uuid, vea_id="VEA-00043",
+                      title="Second gateway advisory")
+        data["advisories"].append(second)
+        row = data["vulnerabilities"][0]
+        row.update(advisory_ids=[first_uuid, second_uuid], authoritative_advisory_id=second_uuid)
+        data["statistics"] = snapshot.statistics(data["advisories"], data["vulnerabilities"])
+
+        saved = self.saved_dataset_page(data, start, end, tlp)
+        generated = self.generated_dataset_page(data, start, end, tlp)[1]
+        for kind, page in (("saved", saved), ("generated", generated)):
+            with self.subTest(kind=kind):
+                self.assert_dataset(page, data, start, end, tlp)
+                self.assertNotIn(NO_ADVISORIES_ASSESSMENT, self.assessment_editor(page).get_text())
+
+    def test_dataset_register_distinguishes_zero_missing_cvss_and_kev(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        data = _sample()
+        first = data["vulnerabilities"][0]
+        first.update(cvss=0.0, cvss_original="0.0", severity="None", cisa_kev=False)
+        second_uuid, second_cve = "198397b8-9888-4ec6-9d0b-a50f3939f2a6", "CVE-2026-12346"
+        second_source = dict(data["advisories"][0], uuid=second_uuid, vea_id="VEA-00043",
+                             cve_ids=[second_cve])
+        second = dict(first, cve_id=second_cve, cvss=None, cvss_original="Unknown",
+                      severity="Unknown", exploitation="None known", cisa_kev=None,
+                      authoritative_advisory_id=second_uuid, advisory_ids=[second_uuid])
+        data["advisories"].append(second_source)
+        data["vulnerabilities"].append(second)
+        data["statistics"] = snapshot.statistics(data["advisories"], data["vulnerabilities"])
+
+        page = self.generated_dataset_page(data, start, end, tlp)[1]
+        dataset = self.assert_dataset(page, data, start, end, tlp)
+        actual = []
+        for row in dataset.select("table#wvs-register tbody tr"):
+            cells = row.find_all(["th", "td"], recursive=False)
+            actual.append([cells[1].get_text(strip=True), cells[2].get_text(strip=True),
+                           cells[4].get_text(strip=True)])
+        self.assertEqual(actual, [["0.0", "None", "No"], ["Unknown", "Unknown", "Unknown"]])
+
+    def test_dataset_shows_recorded_inventory_evidence_when_lookup_is_unavailable(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        for status in ("disabled", "unavailable"):
+            with self.subTest(status=status):
+                data = _sample()
+                match = {
+                    "product": data["vulnerabilities"][0]["affected_products"][0],
+                    "cve_ids": [data["vulnerabilities"][0]["cve_id"]],
+                    "origin": "recorded",
+                }
+                data["inventory"] = {"status": status, "matched_cve_count": 1, "matches": [match]}
+                page = self.generated_dataset_page(data, start, end, tlp)[1]
+                dataset = self.assert_dataset(page, data, start, end, tlp)
+                text = dataset.get_text(" ", strip=True)
+                for value in (match["product"], match["cve_ids"][0], "recorded in advisory", status.capitalize()):
+                    self.assertIn(value, text)
+                self.assertIn("does not confirm version applicability", text)
+                self.assertIn("patch status or compromise", text)
+
+    def test_dataset_inventory_count_for_available_disabled_and_unavailable(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        for status, count in (("available", 0), ("disabled", None), ("unavailable", None)):
+            with self.subTest(status=status):
+                data = _sample()
+                data["inventory"] = {"status": status, "matched_cve_count": count, "matches": []}
+                page = self.generated_dataset_page(data, start, end, tlp)[1]
+                dataset = self.assert_dataset(page, data, start, end, tlp)
+                text = dataset.get_text(" ", strip=True)
+                if status == "available":
+                    self.assertIn("Matched CVEs: 0", text)
+                    self.assertNotIn("Matched CVE count is unavailable", text)
+                else:
+                    self.assertNotIn("Matched CVEs: 0", text)
+                    self.assertIn("Matched CVE count is unavailable", text)
+
+    def test_dataset_empty_and_cve_less_advisories(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        empty = _sample()
+        empty.update(
+            advisories=[], vulnerabilities=[], statistics=snapshot.statistics([], []),
+            inventory={"status": "disabled", "matched_cve_count": None, "matches": []},
+        )
+        page = self.generated_dataset_page(empty, start, end, tlp)[1]
+        dataset = self.assert_dataset(page, empty, start, end, tlp)
+        self.assertIsNone(dataset.select_one("#wvs-without-cve"))
+
+        data = _sample()
+        source = data["advisories"][0]
+        source.update(
+            cve_ids=[], title='<img id="wvs-injected" src=x>',
+            affected_product='Gateway <script id="wvs-injected-script">alert(1)</script>',
+        )
+        data.update(
+            advisories=[source], vulnerabilities=[], statistics=snapshot.statistics([source], []),
+            inventory={"status": "disabled", "matched_cve_count": None, "matches": []},
+        )
+        response, page = self.generated_dataset_page(data, start, end, tlp)
+        dataset = self.assert_dataset(page, data, start, end, tlp)
+        self.assertNotIn(NO_ADVISORIES_ASSESSMENT, self.assessment_editor(page).get_text())
+        without_cve = dataset.select_one("#wvs-without-cve")
+        self.assertIsNotNone(without_cve)
+        with self.pages.app.test_request_context():
+            href = url_for("vea.detail", id=source["uuid"])
+        self.assertEqual([link["href"] for link in without_cve.select("a[href]")], [href])
+        text = without_cve.get_text(" ", strip=True)
+        for value in (source["vea_id"], source["title"], source["affected_product"]):
+            self.assertIn(value, text)
+        self.assertIsNone(dataset.select_one("#wvs-injected, #wvs-injected-script"))
+        self.assertNotIn(b'<img id="wvs-injected"', response.data)
+        self.assertNotIn(b'<script id="wvs-injected-script">', response.data)
+
     def test_invalid_action_or_scope_does_not_generate(self):
+        assessment = "Keep this edited assessment"
         with mock.patch.object(aggregation, "build_snapshot") as build, \
              mock.patch.object(store, "create_draft") as create_draft, \
              mock.patch.object(store, "_actor", return_value="analyst@example.org"):
@@ -259,14 +675,17 @@ class WVSFormUI(unittest.TestCase):
             base = {
                 "title": "Weekly report", "author": "CTI Team", "period_start": "2026-12-07",
                 "period_end": "2026-12-13", "tlp": "amber+strict", "audience": ["SOC"],
-                "csrf_token": token,
+                "csrf_token": token, "executive_assessment": assessment,
             }
             for values in (
                 {**base, "action": "unexpected"},
                 {**base, "action": "generate", "period_start": "2026-12-14"},
             ):
                 with self.subTest(action=values["action"], start=values["period_start"]):
-                    self.assertEqual(self.client.post(f"{PREFIX}/new", data=values).status_code, 400)
+                    response = self.client.post(f"{PREFIX}/new", data=values)
+                    self.assertEqual(response.status_code, 400)
+                    page = BeautifulSoup(response.data, "html.parser")
+                    self.assertEqual(self.assessment_editor(page).get_text(), assessment)
         build.assert_not_called()
         create_draft.assert_not_called()
         self.assert_no_misp_io()
@@ -300,13 +719,19 @@ class WVSFormUI(unittest.TestCase):
             data = {
                 "action": "generate", "title": "Weekly report", "author": "CTI Team",
                 "period_start": "2026-12-07", "period_end": "2026-12-13", "tlp": "amber+strict",
-                "audience": ["SOC"], "csrf_token": self.csrf_token(),
+                "audience": ["SOC"], "executive_assessment": MARKDOWN_ASSESSMENT_SOURCE,
+                "csrf_token": self.csrf_token(),
             }
             with self.assertLogs("webapp.weekly_vulnerability_summary.routes", "WARNING"):
                 response = self.client.post(f"{PREFIX}/new", data=data)
         self.assertEqual(response.status_code, 503)
         self.assertNotIn(b"private source details", response.data)
         self.assertNotIn(b"No Vulnerability Advisories eligible", response.data)
+        page = BeautifulSoup(response.data, "html.parser")
+        editor = self.assert_markdown_assessment_editor(page)
+        self.assertEqual(editor.get_text(), MARKDOWN_ASSESSMENT_SOURCE)
+        self.assertIsNone(page.select_one("#wvs-markdown-source-injection"))
+        self.assertNotIn(b'<img id="wvs-markdown-source-injection"', response.data)
         build.assert_called_once()
         self.assert_no_misp_io()
 
@@ -361,12 +786,13 @@ class WVSFormUI(unittest.TestCase):
     def test_invalid_or_expired_prior_token_returns_400_without_generating(self):
         start, end = date(2026, 12, 7), date(2026, 12, 13)
         actor, tlp = "analyst@example.org", "amber+strict"
+        assessment = "Keep this edited assessment"
         with mock.patch("itsdangerous.timed.time.time", return_value=100_000):
             expired = self.sign_snapshot(_sample(), actor, start, end, tlp)
         data = {
             "action": "generate", "title": "Preserved title", "author": "Preserved author",
             "period_start": start.isoformat(), "period_end": end.isoformat(), "tlp": tlp,
-            "audience": ["SOC"],
+            "audience": ["SOC"], "executive_assessment": assessment,
         }
         with mock.patch.object(aggregation, "build_snapshot") as build, \
              mock.patch.object(store, "create_draft") as create_draft, \
@@ -381,6 +807,7 @@ class WVSFormUI(unittest.TestCase):
                     self.assertEqual(page.select_one('input[name="title"]')["value"], "Preserved title")
                     self.assertEqual(page.select_one('input[name="author"]')["value"], "Preserved author")
                     self.assertIsNone(page.select_one('input[name="snapshot_token"]'))
+                    self.assertEqual(self.assessment_editor(page).get_text(), assessment)
         build.assert_not_called()
         create_draft.assert_not_called()
         self.assert_no_misp_io()
@@ -504,13 +931,16 @@ class WVSFormUI(unittest.TestCase):
             period_start=date(2026, 12, 8), period_end=date(2026, 12, 13),
         ))
         path = f"{PREFIX}/{EVENT_UUID}/edit"
+        assessment = "Unsaved assessment"
         data = {
             "action": "refresh", "revision": summary.revision, "title": "Unsaved revision",
             "author": summary.author, "period_start": "2026-12-07", "period_end": "2026-12-13",
-            "tlp": "amber+strict", "audience": ["SOC"],
+            "tlp": "amber+strict", "audience": ["SOC"], "executive_assessment": assessment,
         }
         with mock.patch.object(store, "get_wvs", side_effect=[summary, summary, refreshed]) as get_wvs, \
              mock.patch.object(store, "refresh_draft", return_value=EVENT_UUID) as refresh, \
+             mock.patch.object(store, "create_draft") as create_draft, \
+             mock.patch.object(store, "update_draft") as update_draft, \
              mock.patch.object(store, "_actor", return_value="analyst@example.org"):
             self.form_page(path)
             data["csrf_token"] = self.csrf_token()
@@ -519,10 +949,47 @@ class WVSFormUI(unittest.TestCase):
         page = BeautifulSoup(response.data, "html.parser")
         self.assertEqual(page.select_one('input[name="title"]')["value"], "Unsaved revision")
         self.assertEqual(page.select_one('input[name="revision"]')["value"], refreshed.revision)
+        self.assertEqual(self.assessment_editor(page).get_text(), assessment)
         self.assertIn("Other edits have not been saved.", page.get_text(" ", strip=True))
         refresh.assert_called_once_with(EVENT_UUID, summary.revision, start=date(2026, 12, 7),
                                         end=date(2026, 12, 13), tlp="amber+strict")
+        create_draft.assert_not_called()
+        update_draft.assert_not_called()
         self.assertEqual(get_wvs.call_count, 3)
+        self.assert_no_misp_io()
+
+    def test_edit_refresh_empty_snapshot_honors_posted_assessment(self):
+        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
+        path = f"{PREFIX}/{EVENT_UUID}/edit"
+        for saved_assessment, expected in (("Saved assessment", ""), ("", NO_ADVISORIES_ASSESSMENT)):
+            with self.subTest(saved_assessment=saved_assessment):
+                summary = store._wvs_ns(test_wvs_pages._event(
+                    snapshot=_sample(), executive_assessment=saved_assessment,
+                ))
+                refreshed = store._wvs_ns(test_wvs_pages._event(
+                    snapshot=_empty_sample(), executive_assessment=saved_assessment,
+                ))
+                form = {
+                    "action": "refresh", "revision": summary.revision,
+                    "title": summary.title, "author": summary.author,
+                    "period_start": start.isoformat(), "period_end": end.isoformat(),
+                    "tlp": tlp, "audience": ["SOC"], "executive_assessment": "",
+                }
+                with mock.patch.object(store, "get_wvs", side_effect=[summary, summary, refreshed]) as get_wvs, \
+                     mock.patch.object(store, "refresh_draft", return_value=EVENT_UUID) as refresh, \
+                     mock.patch.object(store, "create_draft") as create_draft, \
+                     mock.patch.object(store, "update_draft") as update_draft, \
+                     mock.patch.object(store, "_actor", return_value="analyst@example.org"):
+                    self.form_page(path)
+                    form["csrf_token"] = self.csrf_token()
+                    response = self.client.post(path, data=form)
+                self.assertEqual(response.status_code, 200)
+                page = BeautifulSoup(response.data, "html.parser")
+                self.assertEqual(self.assessment_editor(page).get_text(), expected)
+                refresh.assert_called_once_with(EVENT_UUID, summary.revision, start=start, end=end, tlp=tlp)
+                create_draft.assert_not_called()
+                update_draft.assert_not_called()
+                self.assertEqual(get_wvs.call_count, 3)
         self.assert_no_misp_io()
 
     def test_edit_refresh_rejects_stale_revision_and_lower_tlp_without_refresh(self):
@@ -584,6 +1051,17 @@ class WVSFormUI(unittest.TestCase):
         self.assertIsNotNone(edit_link)
         self.assert_no_misp_io()
 
+    def test_saved_detail_renders_existing_default_assessment_only_once(self):
+        for assessment in (NO_ADVISORIES_ASSESSMENT, NO_ADVISORIES_ASSESSMENT + "\n"):
+            with self.subTest(trailing_newline=assessment.endswith("\n")):
+                summary = store._wvs_ns(test_wvs_pages._event(
+                    snapshot=_empty_sample(), executive_assessment=assessment,
+                ))
+                with mock.patch.object(store, "get_wvs", return_value=summary):
+                    page = self.form_page(f"{PREFIX}/{EVENT_UUID}")
+                self.assertEqual(page.get_text(" ", strip=True).count(NO_ADVISORIES_ASSESSMENT), 1)
+        self.assert_no_misp_io()
+
     def test_frozen_states_hide_edit_link_and_reject_direct_edit(self):
         for state in ("pending-review", "approved", "rejected"):
             with self.subTest(state=state):
@@ -606,4 +1084,3 @@ class WVSFormUI(unittest.TestCase):
             with self.assertLogs("webapp.weekly_vulnerability_summary.routes", "WARNING"):
                 self.form_page(f"{PREFIX}/{EVENT_UUID}/edit", status=503)
         self.assert_no_misp_io()
-
