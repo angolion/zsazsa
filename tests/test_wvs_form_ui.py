@@ -44,6 +44,10 @@ def _empty_sample():
 
 
 WVS_PRODUCT = "Weekly vulnerability summary"
+SAVED_UUID = "1c1d6a8e-61b4-4f0b-9a55-1f4f1d2f0a02"
+FORM_START = date(2026, 12, 7)
+FORM_END = date(2026, 12, 13)
+FORM_TLP = "amber+strict"
 
 
 def _recipient(name, *, role="SOC", clearance="red", products=(WVS_PRODUCT,),
@@ -146,6 +150,33 @@ class WVSFormUI(unittest.TestCase):
         self.assertEqual(markers[0].get("type"), "hidden")
         return markers[0].get("value", "")
 
+    def assessment_context(self, page):
+        contexts = page.select('form#wvs-form input[name="assessment_context"]')
+        self.assertLessEqual(len(contexts), 1)
+        if not contexts:
+            return None
+        self.assertEqual(contexts[0].get("type"), "hidden")
+        return contexts[0].get("value", "")
+
+    def assert_native_save(self, page, expected=True):
+        button = page.select_one("form#wvs-form #wvs-save-draft")
+        if not expected:
+            self.assertIsNone(button)
+            return
+        self.assertIsNotNone(button)
+        self.assertEqual(button.name, "button")
+        self.assertEqual(button.get("type", "submit"), "submit")
+        self.assertEqual((button.get("name"), button.get("value")), ("action", "save"))
+        self.assertIsNone(button.get("formaction"))
+        review = page.select_one("form#wvs-form #step-review")
+        self.assertIsNotNone(review)
+        self.assertIs(review.find_next(id="wvs-save-draft"), button)
+        self.assertIsNone(button.find_parent(id="step-review"))
+        for action in ("submit", "publish"):
+            self.assertIsNone(page.select_one(
+                f'form#wvs-form [name="action"][value="{action}"]'
+            ))
+
     def assert_assessment_warning(self, page, expected=True):
         warning = page.select_one(
             "#step-assessment #wvs-assessment-stale-warning[role='alert']"
@@ -171,12 +202,13 @@ class WVSFormUI(unittest.TestCase):
             summary = store._wvs_ns(test_wvs_pages._event(
                 snapshot=data, period_start=start, period_end=end, tlp=tlp, **event_fields,
             ))
-        with mock.patch.object(store, "get_wvs", return_value=summary), \
+        with mock.patch.object(store, "get_wvs", return_value=summary) as get_wvs, \
              mock.patch.object(aggregation, "build_snapshot") as build, \
              mock.patch.object(store, "create_draft") as create_draft, \
              mock.patch.object(store, "refresh_draft") as refresh_draft, \
              mock.patch.object(store, "update_draft") as update_draft:
             page = self.form_page(f"{PREFIX}/{EVENT_UUID}/edit")
+        get_wvs.assert_called_once_with(EVENT_UUID)
         build.assert_not_called()
         for write in (create_draft, refresh_draft, update_draft):
             write.assert_not_called()
@@ -184,7 +216,8 @@ class WVSFormUI(unittest.TestCase):
         return page
 
     def generated_dataset_page(self, data, start, end, tlp, *, token=None, classification_token=None,
-                               assessment="", assessment_review=None, build_error=None, status=200):
+                               assessment="", assessment_review=None, build_error=None, status=200,
+                               assessment_context=None):
         snapshot.validate(data)
         actor = "analyst@example.org"
         form = {
@@ -198,6 +231,8 @@ class WVSFormUI(unittest.TestCase):
             form["classification_token"] = classification_token
         if assessment_review is not None:
             form["assessment_review"] = assessment_review
+        if assessment_context is not None:
+            form["assessment_context"] = assessment_context
         with mock.patch.object(aggregation, "build_snapshot", return_value=data,
                                side_effect=build_error) as build, \
              mock.patch.object(store, "create_draft") as create_draft, \
@@ -216,6 +251,24 @@ class WVSFormUI(unittest.TestCase):
         self.assert_no_misp_io()
         return response, BeautifulSoup(response.data, "html.parser")
 
+    def generated_page(self, data=None, *, start=FORM_START, end=FORM_END, tlp=FORM_TLP, **kwargs):
+        data = _sample() if data is None else data
+        return self.generated_dataset_page(data, start, end, tlp, **kwargs)[1]
+
+    def wvs_summary(self, data=None, **event_fields):
+        data = _sample() if data is None else data
+        fields = {"snapshot": data, "period_start": FORM_START, "period_end": FORM_END, "tlp": FORM_TLP}
+        fields.update(event_fields)
+        return store._wvs_ns(test_wvs_pages._event(**fields))
+
+    def saved_page(self, data=None, **event_fields):
+        data = _sample() if data is None else data
+        summary = self.wvs_summary(data, **event_fields)
+        page = self.saved_dataset_page(
+            data, summary.period_start, summary.period_end, summary.tlp, summary=summary,
+        )
+        return summary, page
+
     def regenerate_dataset_page(self, page, data, start, end, tlp, assessment,
                                 build_error=None, status=200):
         token = page.select_one('input[type="hidden"][name="snapshot_token"]')["value"]
@@ -224,6 +277,7 @@ class WVSFormUI(unittest.TestCase):
             data, start, end, tlp, token=token,
             classification_token=classification["value"] if classification is not None else None,
             assessment=assessment, assessment_review=self.assessment_review_marker(page),
+            assessment_context=self.assessment_context(page),
             build_error=build_error, status=status,
         )
 
@@ -234,7 +288,8 @@ class WVSFormUI(unittest.TestCase):
             "period_start": start.isoformat(), "period_end": end.isoformat(), "tlp": tlp,
             "audience": list(audience), "executive_assessment": assessment,
         }
-        for name in ("snapshot_token", "classification_token", "assessment_review", "assessment_cleared"):
+        for name in ("revision", "snapshot_token", "classification_token", "assessment_context",
+                     "assessment_review", "assessment_cleared"):
             control = page.select_one(f'form#wvs-form input[type="hidden"][name="{name}"]')
             if control is not None and not control.has_attr("disabled"):
                 form[name] = control.get("value", "")
@@ -243,7 +298,7 @@ class WVSFormUI(unittest.TestCase):
         return form
 
     def refresh_saved_dataset_page(self, page, summary, refreshed, start, end, tlp, assessment,
-                                   *, submit_review_marker=True):
+                                   *, submit_review_marker=True, context=True, **changes):
         revision = page.select_one('input[type="hidden"][name="revision"]')["value"]
         self.assertEqual(revision, summary.revision)
         form = {
@@ -255,6 +310,10 @@ class WVSFormUI(unittest.TestCase):
         marker = self.assessment_review_marker(page)
         if submit_review_marker and marker is not None:
             form["assessment_review"] = marker
+        context = self.assessment_context(page) if context is True else context
+        if context is not None and context is not False:
+            form["assessment_context"] = context
+        form.update(changes)
         path = f"{PREFIX}/{EVENT_UUID}/edit"
         with mock.patch.object(store, "get_wvs", side_effect=[summary, refreshed]) as get_wvs, \
              mock.patch.object(store, "refresh_draft", return_value=EVENT_UUID) as refresh, \
@@ -264,12 +323,73 @@ class WVSFormUI(unittest.TestCase):
             form["csrf_token"] = self.csrf_token()
             response = self.client.post(path, data=form)
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(get_wvs.call_count, 2)
         refresh.assert_called_once_with(EVENT_UUID, revision, start=start, end=end, tlp=tlp)
         create_draft.assert_not_called()
         update_draft.assert_not_called()
-        self.assertEqual(get_wvs.call_count, 2)
         self.assert_no_misp_io()
         return response, BeautifulSoup(response.data, "html.parser")
+
+    def save_form(self, page, start, end, tlp, **changes):
+        changes.setdefault("title", page.select_one('input[name="title"]').get("value", ""))
+        changes.setdefault("author", page.select_one('input[name="author"]').get("value", ""))
+        changes.setdefault("assessment", self.assessment_editor(page).get_text())
+        changes.setdefault("audience", tuple(
+            box["value"] for box in page.select('input[name="audience"][checked]')
+        ))
+        return self.roundtrip_form(page, start, end, tlp, action="save", **changes)
+
+    def post_save(self, form, *, summary=None, actor="analyst@example.org",
+                  actor_error=None, csrf=True, write=None, write_kwargs=None, get_error=None):
+        form = MultiDict(form)
+        form.poplist("csrf_token")
+        if csrf:
+            form["csrf_token"] = self.csrf_token()
+        path = f"{PREFIX}/{EVENT_UUID}/edit" if summary is not None else f"{PREFIX}/new"
+        with mock.patch.multiple(
+            store, _actor=mock.DEFAULT, get_wvs=mock.DEFAULT,
+            create_draft=mock.DEFAULT, update_draft=mock.DEFAULT,
+            refresh_draft=mock.DEFAULT, create_lower_tlp_draft=mock.DEFAULT,
+            delete_draft=mock.DEFAULT, regenerate_unsaved_downgrade=mock.DEFAULT,
+            submit=mock.DEFAULT,
+        ) as patches, \
+             mock.patch.object(aggregation, "build_snapshot") as build, \
+             mock.patch("notifier.email.send_email") as send:
+            patches["_actor"].return_value = actor
+            patches["_actor"].side_effect = actor_error
+            patches["get_wvs"].return_value = summary
+            patches["get_wvs"].side_effect = get_error
+            if write:
+                patches[write].return_value = (
+                    SAVED_UUID if write == "create_draft" else EVENT_UUID
+                )
+                for key, value in (write_kwargs or {}).items():
+                    setattr(patches[write], key, value)
+            response = self.client.post(path, data=form)
+        build.assert_not_called()
+        for name in set(patches) - {"_actor", "get_wvs", write}:
+            patches[name].assert_not_called()
+        send.assert_not_called()
+        self.assert_no_misp_io()
+        return response, patches
+
+    def assert_save_redirect(self, response, expected_id):
+        self.assertEqual(response.status_code, 303)
+        location = response.headers["Location"]
+        self.assertTrue(location.endswith(f"{PREFIX}/{expected_id}"))
+        self.assertNotIn("/edit", location)
+
+    def assert_save_retained(self, response, form, status=400):
+        self.assertEqual(response.status_code, status)
+        page = BeautifulSoup(response.data, "html.parser")
+        self.assertEqual(page.select_one('input[name="title"]').get("value", ""), form.get("title", ""))
+        self.assertEqual(page.select_one('input[name="author"]').get("value", ""), form.get("author", ""))
+        expected = form.get("executive_assessment", "").replace("\r\n", "\n").replace("\r", "\n")
+        actual = self.assessment_editor(page).get_text().replace("\r\n", "\n").replace("\r", "\n")
+        self.assertEqual(actual, expected)
+        if expected.strip():
+            self.assert_assessment_warning(page)
+        return page
 
     def assert_dataset(self, page, data, start, end, tlp):
         dataset = page.select_one("#step-dataset div#wvs-dataset")
@@ -1184,6 +1304,14 @@ class WVSFormUI(unittest.TestCase):
         self.assert_assessment_warning(blank, False)
 
         assessment = "Analyst assessment\r\nwith evidence & review ~ *"
+        current = measured(
+            self.generated_dataset_page, _sample(), start, end, tlp, assessment=assessment,
+        )
+        unchanged = measured(
+            self.regenerate_dataset_page, current, _sample(), start, end, tlp, assessment,
+        )
+        self.assert_assessment_warning(unchanged, False)
+
         changed = _sample()
         changed["advisories"][0]["source_fingerprint"] = "b" * 64
         stale = measured(self.regenerate_dataset_page, blank, changed, start, end, tlp, assessment)
@@ -1194,16 +1322,17 @@ class WVSFormUI(unittest.TestCase):
             'input[type="hidden"][name="classification_token"]'
         )["value"]
         self.form_page(f"{PREFIX}/new")
-        unchanged = measured(
+        forged = measured(
             self.generated_dataset_page, changed, start, end, tlp, token=token,
             classification_token=classification_token,
             assessment=assessment, assessment_review="arbitrary & forged",
+            assessment_context=None,
         )
         self.assertEqual(
-            self.assessment_editor(unchanged).get_text().replace("\r\n", "\n"),
+            self.assessment_editor(forged).get_text().replace("\r\n", "\n"),
             assessment.replace("\r\n", "\n"),
         )
-        self.assert_assessment_warning(unchanged, False)
+        self.assert_assessment_warning(forged)
 
     def test_low_form_memory_size_does_not_limit_urlencoded_generation(self):
         start, end = date(2026, 12, 7), date(2026, 12, 13)
@@ -1235,102 +1364,53 @@ class WVSFormUI(unittest.TestCase):
         self.assert_no_misp_io()
 
     def test_edit_refresh_uses_revision_and_rereads_saved_draft(self):
-        summary = store._wvs_ns(test_wvs_pages._event())
-        refreshed = store._wvs_ns(test_wvs_pages._event(
-            period_start=date(2026, 12, 8), period_end=date(2026, 12, 13),
-        ))
-        path = f"{PREFIX}/{EVENT_UUID}/edit"
-        assessment = "Unsaved assessment"
-        data = {
-            "action": "refresh", "revision": summary.revision, "title": "Unsaved revision",
-            "author": summary.author, "period_start": "2026-12-07", "period_end": "2026-12-13",
-            "tlp": "amber+strict", "audience": ["SOC"], "executive_assessment": assessment,
-        }
-        with mock.patch.object(store, "get_wvs", side_effect=[summary, summary, refreshed]) as get_wvs, \
-             mock.patch.object(store, "refresh_draft", return_value=EVENT_UUID) as refresh, \
-             mock.patch.object(store, "create_draft") as create_draft, \
-             mock.patch.object(store, "update_draft") as update_draft, \
-             mock.patch.object(store, "_actor", return_value="analyst@example.org"):
-            self.form_page(path)
-            data["csrf_token"] = self.csrf_token()
-            response = self.client.post(path, data=data)
-        self.assertEqual(response.status_code, 200)
-        page = BeautifulSoup(response.data, "html.parser")
+        summary, page = self.saved_page()
+        refreshed = self.wvs_summary(period_start=FORM_START + timedelta(days=1))
+        _, page = self.refresh_saved_dataset_page(
+            page, summary, refreshed, FORM_START, FORM_END, FORM_TLP, "Unsaved assessment",
+            title="Unsaved revision",
+        )
         self.assertEqual(page.select_one('input[name="title"]')["value"], "Unsaved revision")
         self.assertEqual(page.select_one('input[name="revision"]')["value"], refreshed.revision)
-        self.assertEqual(self.assessment_editor(page).get_text(), assessment)
+        self.assertEqual(self.assessment_editor(page).get_text(), "Unsaved assessment")
         self.assertIn("Other edits have not been saved.", page.get_text(" ", strip=True))
-        refresh.assert_called_once_with(EVENT_UUID, summary.revision, start=date(2026, 12, 7),
-                                        end=date(2026, 12, 13), tlp="amber+strict")
-        create_draft.assert_not_called()
-        update_draft.assert_not_called()
-        self.assertEqual(get_wvs.call_count, 3)
-        self.assert_no_misp_io()
 
     def test_edit_refresh_empty_snapshot_honors_posted_assessment(self):
-        start, end, tlp = date(2026, 12, 7), date(2026, 12, 13), "amber+strict"
-        path = f"{PREFIX}/{EVENT_UUID}/edit"
-        for saved_assessment, expected in (("Saved assessment", ""), ("", NO_ADVISORIES_ASSESSMENT)):
-            with self.subTest(saved_assessment=saved_assessment):
-                summary = store._wvs_ns(test_wvs_pages._event(
-                    snapshot=_sample(), executive_assessment=saved_assessment,
-                ))
-                refreshed = store._wvs_ns(test_wvs_pages._event(
-                    snapshot=_empty_sample(), executive_assessment=saved_assessment,
-                ))
-                form = {
-                    "action": "refresh", "revision": summary.revision,
-                    "title": summary.title, "author": summary.author,
-                    "period_start": start.isoformat(), "period_end": end.isoformat(),
-                    "tlp": tlp, "audience": ["SOC"], "executive_assessment": "",
-                }
-                with mock.patch.object(store, "get_wvs", side_effect=[summary, summary, refreshed]) as get_wvs, \
-                     mock.patch.object(store, "refresh_draft", return_value=EVENT_UUID) as refresh, \
-                     mock.patch.object(store, "create_draft") as create_draft, \
-                     mock.patch.object(store, "update_draft") as update_draft, \
-                     mock.patch.object(store, "_actor", return_value="analyst@example.org"):
-                    self.form_page(path)
-                    form["csrf_token"] = self.csrf_token()
-                    response = self.client.post(path, data=form)
-                self.assertEqual(response.status_code, 200)
-                page = BeautifulSoup(response.data, "html.parser")
+        for saved, expected in (("Saved assessment", ""), ("", NO_ADVISORIES_ASSESSMENT)):
+            with self.subTest(saved_assessment=saved):
+                summary, page = self.saved_page(executive_assessment=saved)
+                refreshed = self.wvs_summary(_empty_sample(), executive_assessment=saved)
+                _, page = self.refresh_saved_dataset_page(
+                    page, summary, refreshed, FORM_START, FORM_END, FORM_TLP, "",
+                )
                 self.assertEqual(self.assessment_editor(page).get_text(), expected)
-                refresh.assert_called_once_with(EVENT_UUID, summary.revision, start=start, end=end, tlp=tlp)
-                create_draft.assert_not_called()
-                update_draft.assert_not_called()
-                self.assertEqual(get_wvs.call_count, 3)
-        self.assert_no_misp_io()
 
     def test_edit_refresh_rejects_stale_revision_and_lower_tlp_without_refresh(self):
-        summary = store._wvs_ns(test_wvs_pages._event())
-        path = f"{PREFIX}/{EVENT_UUID}/edit"
+        summary, page = self.saved_page()
         cases = (
-            {"revision": "stale-revision", "tlp": "amber+strict", "form": False},
-            {"revision": summary.revision, "tlp": "amber", "form": None},
+            ("stale revision", {"revision": "stale-revision"}, False),
+            ("lower TLP", {"tlp": "amber"}, None),
         )
-        for change in cases:
-            with self.subTest(change=change), \
+        for label, changes, form_expected in cases:
+            with self.subTest(case=label), \
                  mock.patch.object(store, "get_wvs", return_value=summary), \
                  mock.patch.object(store, "refresh_draft") as refresh, \
                  mock.patch.object(store, "_actor", return_value="analyst@example.org"):
-                self.form_page(path)
-                data = {
-                    "action": "refresh", "revision": change["revision"], "title": summary.title,
-                    "author": summary.author, "period_start": "2026-12-07", "period_end": "2026-12-13",
-                    "tlp": change["tlp"], "audience": ["SOC"], "csrf_token": self.csrf_token(),
-                }
-                response = self.client.post(path, data=data)
+                form = self.roundtrip_form(
+                    page, FORM_START, FORM_END, FORM_TLP, action="refresh",
+                    assessment=summary.executive_assessment, title=summary.title, author=summary.author,
+                )
+                form.update(changes)
+                response = self.client.post(f"{PREFIX}/{EVENT_UUID}/edit", data=form)
                 self.assertEqual(response.status_code, 409)
-                if change["form"] is False:
+                if form_expected is False:
                     self.assertIsNone(BeautifulSoup(response.data, "html.parser").select_one("form#wvs-form"))
                 refresh.assert_not_called()
-        self.assert_no_misp_io()
+                self.assert_no_misp_io()
 
     def test_edit_form_uses_saved_custom_period(self):
         start, end = date(2026, 2, 3), date(2026, 12, 13)
-        event = test_wvs_pages._event(period_start=start, period_end=end)
-        with mock.patch.object(store, "get_wvs", return_value=store._wvs_ns(event)):
-            page = self.form_page(f"{PREFIX}/{EVENT_UUID}/edit")
+        _, page = self.saved_page(period_start=start, period_end=end)
         self.assertEqual(page.select_one("select#period-preset option[selected]")["value"], "custom")
         self.assertEqual(page.select_one('input[name="period_start"]')["value"], start.isoformat())
         self.assertEqual(page.select_one('input[name="period_end"]')["value"], end.isoformat())
@@ -1343,8 +1423,361 @@ class WVSFormUI(unittest.TestCase):
                     self.assert_form_contract(page, editing=editing)
                     self.assertIsNone(page.select_one('input[name="snapshot_token"]'))
             get_wvs.assert_called_once_with(EVENT_UUID)
-
         self.assert_no_misp_io()
+
+    def test_native_save_and_context_are_present_only_with_a_dataset(self):
+        initial = self.form_page(f"{PREFIX}/new")
+        self.assert_native_save(initial, False)
+        self.assertIsNone(self.assessment_context(initial))
+        for label, data in (("populated", _sample()), ("empty", _empty_sample())):
+            generated = self.generated_page(data, assessment="Analyst assessment")
+            _, saved = self.saved_page(data)
+            for target, page in (("new", generated), ("edit", saved)):
+                with self.subTest(dataset=label, target=target):
+                    self.assertTrue(self.assessment_context(page))
+                    self.assert_native_save(page)
+                    self.assert_assessment_warning(page, False)
+
+    def test_save_create_uses_exact_signed_snapshot_and_server_staleness(self):
+        changed = _sample()
+        changed["advisories"][0]["source_fingerprint"] = "b" * 64
+        current = self.generated_page(assessment="Current assessment")
+        empty_data = _empty_sample()
+        empty = self.generated_page(empty_data)
+        empty = self.regenerate_dataset_page(
+            empty, empty_data, FORM_START, FORM_END, FORM_TLP, "",
+        )[1]
+        stale = self.generated_page(assessment="Original assessment")
+        stale = self.regenerate_dataset_page(
+            stale, changed, FORM_START, FORM_END, FORM_TLP, "Original assessment",
+        )[1]
+        cases = (
+            ("current", current, _sample(), "Current assessment", False, ("SOC", "Threat Hunting")),
+            ("empty", empty, empty_data, "", False, ()),
+            ("stale", stale, changed, "Original assessment", True, ("SOC", "Threat Hunting")),
+            ("revised", stale, changed, "Original assessment\nRevised", False, ("SOC", "Threat Hunting")),
+        )
+        for label, page, data, assessment, expected_stale, audience in cases:
+            with self.subTest(case=label):
+                form = self.save_form(
+                    page, FORM_START, FORM_END, FORM_TLP, assessment=assessment,
+                    title="  Edited title  ", author="  Editor  ", audience=audience,
+                )
+                response, patches = self.post_save(form, write="create_draft")
+                self.assert_save_redirect(response, SAVED_UUID)
+                patches["create_draft"].assert_called_once_with({
+                    "title": "Edited title", "author": "Editor",
+                    "period_start": FORM_START, "period_end": FORM_END, "tlp": FORM_TLP,
+                    "audience": ", ".join(audience), "snapshot": data,
+                    "executive_assessment": assessment, "assessment_stale": expected_stale,
+                })
+
+    def test_save_edit_updates_only_editable_fields_and_review_flag(self):
+        cases = (
+            ("current", "Saved assessment", "Saved assessment", False, False, ("SOC",)),
+            ("stale", "Saved assessment", "Saved assessment", True, True, ("SOC",)),
+            ("revised", "Saved assessment", "Saved assessment\nRevised", True, False, ("SOC",)),
+            ("empty", "", "", False, False, ()),
+        )
+        for label, saved, posted, persisted_stale, expected_review, audience in cases:
+            with self.subTest(case=label):
+                summary, page = self.saved_page(
+                    executive_assessment=saved, assessment_stale=persisted_stale,
+                )
+                form = self.save_form(
+                    page, FORM_START, FORM_END, FORM_TLP, assessment=posted,
+                    title="  Edited title  ", author="  Editor  ", audience=audience,
+                )
+                revision = self.token(page, "revision")
+                self.assertEqual(form["revision"], revision)
+                response, patches = self.post_save(form, summary=summary, write="update_draft")
+                self.assert_save_redirect(response, EVENT_UUID)
+                patches["update_draft"].assert_called_once_with(
+                    EVENT_UUID,
+                    {"title": "Edited title", "author": "Editor", "audience": ", ".join(audience),
+                     "executive_assessment": posted},
+                    revision, require_review=expected_review,
+                )
+
+    def test_save_after_refresh_uses_new_revision_and_retained_edit(self):
+        original, edited = "Assessment A", "Assessment B"
+        summary, page = self.saved_page(executive_assessment=original)
+        changed = _sample()
+        changed["advisories"][0]["source_fingerprint"] = "b" * 64
+        refreshed = self.wvs_summary(
+            changed, executive_assessment=original, assessment_stale=True,
+        )
+        _, page = self.refresh_saved_dataset_page(
+            page, summary, refreshed, FORM_START, FORM_END, FORM_TLP, edited,
+        )
+        self.assertEqual(self.assessment_editor(page).get_text(), edited)
+        self.assert_assessment_warning(page)
+        for label, posted, expected_review in (
+            ("retained", edited, True), ("revised", edited + "\nC", False),
+        ):
+            with self.subTest(case=label):
+                form = self.save_form(page, FORM_START, FORM_END, FORM_TLP, assessment=posted)
+                revision = self.token(page, "revision")
+                self.assertEqual(form["revision"], revision)
+                self.assertEqual(revision, refreshed.revision)
+                self.assertNotEqual(revision, summary.revision)
+                response, patches = self.post_save(form, summary=refreshed, write="update_draft")
+                self.assert_save_redirect(response, EVENT_UUID)
+                patches["update_draft"].assert_called_once_with(
+                    EVENT_UUID,
+                    {"title": refreshed.title, "author": refreshed.author, "audience": "SOC",
+                     "executive_assessment": posted},
+                    revision, require_review=expected_review,
+                )
+
+    def test_save_context_proof_is_mandatory_and_fail_closed(self):
+        assessment = "Original assessment"
+        changed = _sample()
+        changed["advisories"][0]["source_fingerprint"] = "b" * 64
+        current = self.generated_page(assessment=assessment)
+        stale = self.regenerate_dataset_page(
+            current, changed, FORM_START, FORM_END, FORM_TLP, assessment,
+        )[1]
+        other = self.generated_page(tlp="red", assessment=assessment)
+        summary, saved = self.saved_page(
+            changed, executive_assessment=assessment, assessment_stale=True,
+        )
+        _, other_saved = self.saved_page(executive_assessment=assessment, assessment_stale=True)
+        targets = (("new", stale, other, None), ("edit", saved, other_saved, summary))
+        for target, page, other_page, target_summary in targets:
+            for label in ("missing", "blank", "tampered", "swapped", "marker-missing", "marker-tampered"):
+                with self.subTest(target=target, case=label):
+                    form = self.save_form(page, FORM_START, FORM_END, FORM_TLP)
+                    field = "assessment_review" if label.startswith("marker-") else "assessment_context"
+                    if label in {"missing", "marker-missing"}:
+                        form.pop(field)
+                    elif label == "blank":
+                        form[field] = ""
+                    elif label in {"tampered", "marker-tampered"}:
+                        form[field] += "tampered"
+                    else:
+                        form["assessment_context"] = self.assessment_context(other_page)
+                        other_marker = self.assessment_review_marker(other_page)
+                        if other_marker is None:
+                            form.pop("assessment_review")
+                        else:
+                            form["assessment_review"] = other_marker
+                    response, _ = self.post_save(form, summary=target_summary)
+                    retained = self.assert_save_retained(response, form)
+                    if target_summary is None:
+                        self.assertEqual(
+                            self.token(retained, "snapshot_token"), self.token(page, "snapshot_token"),
+                        )
+                    else:
+                        self.assertEqual(
+                            retained.select_one('input[name="revision"]')["value"],
+                            self.token(page, "revision"),
+                        )
+
+        current_summary, current_saved = self.saved_page(executive_assessment=assessment)
+        for target, page, target_summary in (
+            ("new", current, None), ("edit", current_saved, current_summary),
+        ):
+            with self.subTest(target=target, case="forged marker"):
+                form = self.save_form(page, FORM_START, FORM_END, FORM_TLP)
+                form["assessment_review"] = "forged marker"
+                response, _ = self.post_save(form, summary=target_summary)
+                self.assert_save_retained(response, form)
+
+        empty_data = _empty_sample()
+        empty = self.generated_page(empty_data)
+        empty = self.regenerate_dataset_page(
+            empty, empty_data, FORM_START, FORM_END, FORM_TLP, "",
+        )[1]
+        form = self.save_form(empty, FORM_START, FORM_END, FORM_TLP)
+        form.pop("assessment_context")
+        response, _ = self.post_save(form)
+        retained = self.assert_save_retained(response, form)
+        self.assert_assessment_warning(retained, False)
+
+    def test_save_rejects_missing_expired_tampered_and_wrong_actor_snapshots(self):
+        assessment = "Retained assessment"
+        actor = "analyst@example.org"
+        initial = self.form_page(f"{PREFIX}/new")
+        current = self.generated_page(assessment=assessment)
+        expired = self.expired_call(self.generated_page, assessment=assessment)
+        tampered = self.save_form(current, FORM_START, FORM_END, FORM_TLP)
+        tampered["snapshot_token"] += "tampered"
+        cases = (
+            ("missing snapshot", self.roundtrip_form(
+                initial, FORM_START, FORM_END, FORM_TLP, action="save", assessment=assessment,
+            ), actor),
+            ("expired", self.save_form(expired, FORM_START, FORM_END, FORM_TLP), actor),
+            ("cross-actor", self.save_form(current, FORM_START, FORM_END, FORM_TLP), "other@example.org"),
+            ("tampered", tampered, actor),
+        )
+        for label, form, posting_actor in cases:
+            with self.subTest(case=label):
+                response, _ = self.post_save(form, actor=posting_actor)
+                self.assertEqual(response.status_code, 400)
+                if label == "missing snapshot":
+                    page = BeautifulSoup(response.data, "html.parser")
+                    self.assertIsNone(page.select_one('input[name="snapshot_token"]'))
+
+    def test_save_rejects_malformed_unknown_and_cross_scope_posts(self):
+        new_page = self.generated_page(assessment="Retained assessment")
+        summary, edit_page = self.saved_page(executive_assessment="Saved assessment")
+        invalid = (
+            ("unknown", {"unexpected": "value"}),
+            ("server staleness", {"assessment_stale": False}),
+            ("malformed start", {"period_start": "07/12/2026"}),
+            ("malformed end", {"period_end": "2026-02-30"}),
+            ("invalid TLP", {"tlp": "invalid"}),
+            ("missing title", {"title": " "}),
+            ("missing author", {"author": ""}),
+        )
+        scopes = [
+            ("start", FORM_START + timedelta(days=1), FORM_END, FORM_TLP),
+            ("end", FORM_START, FORM_END - timedelta(days=1), FORM_TLP),
+        ]
+        scopes.extend(
+            (f"TLP {target}", FORM_START, FORM_END, target)
+            for target in TLP_LEVELS if target != FORM_TLP
+        )
+        for target, page, target_summary in (
+            ("new", new_page, None), ("edit", edit_page, summary),
+        ):
+            for label, changes in invalid:
+                with self.subTest(target=target, case=label):
+                    form = self.save_form(page, FORM_START, FORM_END, FORM_TLP)
+                    form.update(changes)
+                    response, _ = self.post_save(form, summary=target_summary)
+                    self.assertEqual(response.status_code, 400)
+            with self.subTest(target=target, case="duplicate title"):
+                form = MultiDict(self.save_form(page, FORM_START, FORM_END, FORM_TLP))
+                form.add("title", form.get("title"))
+                response, _ = self.post_save(form, summary=target_summary)
+                self.assertEqual(response.status_code, 400)
+            for label, posted_start, posted_end, posted_tlp in scopes:
+                with self.subTest(target=target, case=label):
+                    form = self.save_form(page, posted_start, posted_end, posted_tlp)
+                    response, _ = self.post_save(form, summary=target_summary)
+                    self.assertEqual(response.status_code, 409)
+
+    def test_save_requires_csrf_and_permission(self):
+        new_page = self.generated_page(assessment="Retained assessment")
+        summary, edit_page = self.saved_page(executive_assessment="Saved assessment")
+        targets = (
+            ("new", new_page, None, "create_draft"),
+            ("edit", edit_page, summary, "update_draft"),
+        )
+        for target, page, target_summary, write in targets:
+            cases = (
+                ("csrf", {"csrf": False}, None),
+                ("actor", {"actor_error": PermissionError("private actor detail")}, "private actor detail"),
+                ("write", {
+                    "write": write,
+                    "write_kwargs": {"side_effect": PermissionError("private write detail")},
+                }, "private write detail"),
+            )
+            for label, kwargs, secret in cases:
+                with self.subTest(target=target, case=label):
+                    form = self.save_form(page, FORM_START, FORM_END, FORM_TLP)
+                    response, patches = self.post_save(form, summary=target_summary, **kwargs)
+                    self.assertEqual(response.status_code, 403)
+                    if secret:
+                        self.assertNotIn(secret, response.get_data(as_text=True))
+                    if label == "write":
+                        patches[write].assert_called_once()
+
+    def test_save_edit_rejects_missing_stale_revision_and_state_conflicts(self):
+        summary, page = self.saved_page(executive_assessment="Saved assessment")
+        locked = self.wvs_summary(
+            executive_assessment="Saved assessment", review_state="pending-review",
+        )
+        cases = (
+            ("missing revision", None, summary),
+            ("stale revision", "stale-revision", summary),
+            ("locked", None, locked),
+        )
+        for label, revision, target_summary in cases:
+            with self.subTest(case=label):
+                form = self.save_form(page, FORM_START, FORM_END, FORM_TLP)
+                if label == "missing revision":
+                    form.pop("revision")
+                elif revision is not None:
+                    form["revision"] = revision
+                response, _ = self.post_save(form, summary=target_summary)
+                self.assertEqual(response.status_code, 409)
+        with self.subTest(case="update conflict"):
+            form = self.save_form(page, FORM_START, FORM_END, FORM_TLP)
+            response, patches = self.post_save(
+                form, summary=summary, write="update_draft",
+                write_kwargs={"side_effect": store.WVSStateChanged("private conflict")},
+            )
+            self.assertEqual(response.status_code, 409)
+            patches["update_draft"].assert_called_once()
+
+    def test_save_persistence_failures_and_invalid_uuids_are_sanitized(self):
+        new_page = self.generated_page(assessment="Retained assessment")
+        summary, edit_page = self.saved_page(executive_assessment="Saved assessment")
+        targets = (
+            ("new", new_page, None, "create_draft"),
+            ("edit", edit_page, summary, "update_draft"),
+        )
+        for target, page, target_summary, write in targets:
+            cases = [
+                ("runtime", {"side_effect": RuntimeError(f"private {target} runtime detail")},
+                 f"private {target} runtime detail"),
+                ("timeout", {"side_effect": TimeoutError(f"private {target} timeout detail")},
+                 f"private {target} timeout detail"),
+                ("invalid UUID", {"return_value": "private-invalid-uuid"}, "private-invalid-uuid"),
+                ("missing UUID", {"return_value": None}, None),
+            ]
+            if write == "update_draft":
+                cases.append(("wrong UUID", {"return_value": SAVED_UUID}, None))
+            for label, kwargs, secret in cases:
+                with self.subTest(target=target, case=label):
+                    with self.assertLogs("webapp.weekly_vulnerability_summary.routes", "WARNING"):
+                        response, patches = self.post_save(
+                            self.save_form(page, FORM_START, FORM_END, FORM_TLP),
+                            summary=target_summary, write=write, write_kwargs=kwargs,
+                        )
+                    self.assertEqual(response.status_code, 503)
+                    patches[write].assert_called_once()
+                    if secret:
+                        self.assertNotIn(secret, response.get_data(as_text=True))
+        with self.assertLogs("webapp.weekly_vulnerability_summary.routes", "WARNING"):
+            response, _ = self.post_save(
+                self.save_form(edit_page, FORM_START, FORM_END, FORM_TLP), summary=summary,
+                get_error=RuntimeError("private read detail"),
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("private read detail", response.get_data(as_text=True))
+
+    def test_regeneration_and_refresh_without_valid_context_retain_text_as_stale(self):
+        assessment = "Retained nonblank assessment"
+        current = self.generated_page(assessment=assessment)
+        token = self.token(current, "snapshot_token")
+        classification = self.token(current, "classification_token")
+        for label, context in (
+            ("missing", None), ("invalid", "invalid"), ("valid", self.assessment_context(current)),
+        ):
+            with self.subTest(action="generate", context=label):
+                page = self.generated_page(
+                    token=token, classification_token=classification, assessment=assessment,
+                    assessment_review=self.assessment_review_marker(current), assessment_context=context,
+                )
+                self.assertEqual(self.assessment_editor(page).get_text(), assessment)
+                self.assert_assessment_warning(page, label != "valid")
+
+        summary, saved = self.saved_page(executive_assessment=assessment)
+        capture_only = _sample()
+        capture_only["generated_at"] = "2026-12-14T00:02:00Z"
+        refreshed = self.wvs_summary(capture_only, executive_assessment=assessment)
+        for label, context in (("missing", False), ("invalid", "invalid"), ("valid", True)):
+            with self.subTest(action="refresh", context=label):
+                _, page = self.refresh_saved_dataset_page(
+                    saved, summary, refreshed, FORM_START, FORM_END, FORM_TLP, assessment,
+                    context=context,
+                )
+                self.assertEqual(self.assessment_editor(page).get_text(), assessment)
+                self.assert_assessment_warning(page, label != "valid")
 
     def test_list_and_draft_detail_link_to_new_and_edit(self):
         draft = test_wvs_pages._event()

@@ -431,6 +431,66 @@ class Workflow(unittest.TestCase):
         self.assertFalse(current.assessment_stale)
         self.assertFalse(current.ai_drafted)
 
+    def test_require_review_carries_refresh_stale_through_later_edits(self):
+        uuid = store.create_draft(fixtures._data(ai_drafted=True))
+        draft = store.get_wvs(uuid)
+        changed = deepcopy(draft.snapshot)
+        changed["advisories"][0]["source_fingerprint"] = "b" * 64
+        self.assertNotEqual(changed["advisories"][0]["source_fingerprint"],
+                            draft.snapshot["advisories"][0]["source_fingerprint"])
+        with mock.patch.object(store.aggregation, "build_snapshot", return_value=changed):
+            store.refresh_draft(uuid, draft.revision, start=draft.period_start, end=draft.period_end)
+        current = store.get_wvs(uuid)
+        self.assertTrue(current.assessment_stale)
+
+        store.update_draft(uuid, {"executive_assessment": "Posted replacement."},
+                           current.revision, require_review=True)
+        current = store.get_wvs(uuid)
+        self.assertEqual((current.executive_assessment, current.assessment_stale, current.ai_drafted),
+                         ("Posted replacement.", True, True))
+
+        store.update_draft(uuid, {"executive_assessment": ""}, current.revision,
+                           require_review=True)
+        current = store.get_wvs(uuid)
+        self.assertEqual((current.executive_assessment, current.assessment_stale, current.ai_drafted),
+                         ("", False, False))
+
+        store.update_draft(uuid, {"executive_assessment": "Reviewed replacement."},
+                           current.revision, require_review=True)
+        current = store.get_wvs(uuid)
+        self.assertEqual((current.executive_assessment, current.assessment_stale, current.ai_drafted),
+                         ("Reviewed replacement.", True, False))
+
+    def test_metadata_and_normalized_assessment_edits_preserve_stale(self):
+        uuid = store.create_draft(fixtures._data(
+            executive_assessment="First line\nSecond line", assessment_stale=True, ai_drafted=True))
+        current = store.get_wvs(uuid)
+        for changes in ({"title": "Renamed", "author": "Reviewer", "audience": "IR"},
+                        {"executive_assessment": "\r\nFirst line\r\nSecond line\r\n"}):
+            with self.subTest(changes=changes):
+                store.update_draft(uuid, changes, current.revision, require_review=False)
+                current = store.get_wvs(uuid)
+                self.assertEqual((current.assessment_stale, current.ai_drafted), (True, True))
+
+    def test_require_review_is_keyword_only_and_preserves_update_guards(self):
+        uuid = store.create_draft(fixtures._data(assessment_stale=True, ai_drafted=True))
+        current = store.get_wvs(uuid)
+        with self.assertRaises(TypeError):
+            store.update_draft(uuid, {}, current.revision, True)
+        for changes in ({"assessment_stale": False}, {"ai_drafted": False}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                store.update_draft(uuid, changes, current.revision, require_review=True)
+        with self.assertRaises(store.WVSStateChanged):
+            store.update_draft(uuid, {"title": "Late"}, "outdated", require_review=True)
+        self.misp.update_object.assert_not_called()
+
+        store.submit(uuid, current.revision)
+        pending = store.get_wvs(uuid)
+        self.misp.update_object.reset_mock()
+        with self.assertRaisesRegex(ValueError, "draft"):
+            store.update_draft(uuid, {"title": "Late"}, pending.revision, require_review=True)
+        self.misp.update_object.assert_not_called()
+
     def test_both_approval_paths_require_explicit_confirmation_of_stale_assessment(self):
         for approve in (store.approve_draft, store.approve_reviewed):
             with self.subTest(path=approve.__name__):

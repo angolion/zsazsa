@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 from bs4 import BeautifulSoup
@@ -315,10 +316,11 @@ class WVSPages(unittest.TestCase):
         self.assertNotIn(b"No weekly vulnerability summaries found", response.data)
         self.misp.search.assert_not_called()
 
-    def detail_page(self, event, status=200):
+    def detail_page(self, event, status=200, query=None):
+        self.misp.get_event.reset_mock()
         self.misp.get_event.side_effect = None
         self.misp.get_event.return_value = event
-        response = self.client.get(f"{PREFIX}/{EVENT_UUID}")
+        response = self.client.get(f"{PREFIX}/{EVENT_UUID}", query_string=query)
         self.assertEqual(response.status_code, status)
         self.misp.get_event.assert_called_once_with(EVENT_UUID, pythonify=True)
         self.misp.search.assert_not_called()
@@ -377,3 +379,247 @@ class WVSPages(unittest.TestCase):
         self.assertIn(b"This weekly vulnerability summary is unavailable", response.data)
         self.assertNotIn(b"sensitive upstream message", response.data)
         self.assertNotIn(b"No Vulnerability Advisories eligible", response.data)
+
+    def test_detail_final_review_is_read_only_for_every_state(self):
+        cases = (
+            ("draft", {}),
+            ("pending-review", {}),
+            ("approved", {"approved_by": "reviewer@example.org"}),
+            ("rejected", {"rejection_reason": "Insufficient evidence"}),
+        )
+        for state, extra in cases:
+            with self.subTest(state=state):
+                page = self.detail_page(_event(
+                    review_state=state, ai_drafted=True, assessment_stale=True, **extra))
+                final = page.select_one("#wvs-final-review")
+                self.assertIsNotNone(final)
+                self.assertIn("Final review", final.get_text(" ", strip=True))
+                text = page.get_text(" ", strip=True)
+                self.assertEqual("Review copy" in text, state != "approved")
+                self.assertIn("analyst@example.org", text)
+                self.assertIn("AI-assisted draft", text)
+                self.assertIn("out of date", text)
+                if state == "approved":
+                    self.assertIn("reviewer@example.org", text)
+                edit = page.select(f'a[href="{PREFIX}/{EVENT_UUID}/edit"]')
+                self.assertEqual(len(edit), 1 if state == "draft" else 0)
+                if edit:
+                    self.assertEqual(edit[0].get_text(" ", strip=True), "Edit draft")
+                self.assertFalse(page.select(
+                    f'form[action*="{PREFIX}"], [formaction*="{PREFIX}"], '
+                    '#wvs-final-review form, #wvs-final-review [name="action"]'))
+
+    def test_detail_final_review_shows_explicit_missing_values(self):
+        page = self.detail_page(_event(audience="", executive_assessment=""))
+        self.assertIn("No audience selected", page.get_text(" ", strip=True))
+        assessment = page.select_one("#wvs-assessment")
+        self.assertIsNotNone(assessment)
+        self.assertIn("No assessment recorded.", assessment.get_text(" ", strip=True))
+
+    def test_detail_rejection_reason_is_escaped_and_outside_intelligence_sections(self):
+        reason = '<img src=x onerror="alert(1)"> & "needs review"'
+        for state in ("draft", "pending-review", "approved", "rejected"):
+            with self.subTest(state=state):
+                extra = {"approved_by": "reviewer@example.org"} if state == "approved" else {}
+                page = self.detail_page(_event(review_state=state, rejection_reason=reason, **extra))
+                text = page.get_text(" ", strip=True)
+                label = "Rejection reason" if state == "rejected" else "Previous rejection reason"
+                self.assertIn(label, text)
+                self.assertIn(reason, text)
+                self.assertNotIn(reason, str(page))
+                self.assertIsNone(page.find("img", src="x"))
+                for selector in ("#wvs-assessment", "#wvs-dataset"):
+                    section = page.select_one(selector)
+                    self.assertIsNotNone(section)
+                    section_text = section.get_text(" ", strip=True)
+                    self.assertNotIn(reason, section_text)
+                    self.assertNotIn(label, section_text)
+        blank = self.detail_page(_event(review_state="rejected", rejection_reason=""))
+        blank_text = blank.get_text(" ", strip=True)
+        self.assertIn("Rejection reason", blank_text)
+        self.assertIn("No reason was given.", blank_text)
+
+    def test_detail_assessment_uses_native_safe_markdown(self):
+        literal = '<span data-private="yes">literal HTML</span>'
+        assessment = (
+            f"**Bold** and _emphasis_ with [safe](https://example.org). {literal} "
+            "![](https://example.org/private.png) [unsafe](javascript:alert(1))"
+        )
+        page = self.detail_page(_event(executive_assessment=assessment))
+        section = page.select_one("#wvs-assessment")
+        self.assertIsNotNone(section)
+        self.assertIsNotNone(section.select_one("strong"))
+        self.assertIsNotNone(section.select_one("em"))
+        self.assertIn(literal, section.get_text())
+        self.assertNotIn(literal, str(section))
+        self.assertIsNone(section.find("span", attrs={"data-private": "yes"}))
+        self.assertIsNone(section.find("img"))
+        safe = section.find("a", string=lambda value: value and value.strip() == "safe")
+        self.assertIsNotNone(safe)
+        self.assertEqual(safe["href"], "https://example.org")
+        self.assertIsNone(section.find("a", string=lambda value: value and value.strip() == "unsafe"))
+        self.assertTrue(all(a.get("href", "").startswith(("https://", "http://", "/"))
+                            for a in section.find_all("a")))
+
+    def test_detail_shared_dataset_renders_complete_saved_facts(self):
+        data = _sample()
+        source = data["advisories"][0]
+        page = self.detail_page(_event(snapshot=data))
+        dataset = page.select_one("#wvs-dataset")
+        self.assertIsNotNone(dataset)
+        register = dataset.select_one("#wvs-register")
+        self.assertIsNotNone(register)
+        text = dataset.get_text(" ", strip=True)
+        for value in (source["title"], "Latest eligible published advisory per CVE.",
+                      "Inventory lookup: Available", "Matched CVEs: 1",
+                      "inventory lookup at capture", "Gateway: 1", "CWE-79: 1"):
+            self.assertIn(value, text)
+        row = register.select_one("tbody tr")
+        for value in ("CVE-2026-12345", "9.8", "Critical", "Active", "Yes",
+                      "Gateway", "CWE-79", "VEA-00042", "Authoritative"):
+            self.assertIn(value, row.get_text(" ", strip=True))
+        link = register.find("a", href=lambda href: href and href.endswith(source["uuid"]))
+        self.assertIsNotNone(link)
+        self.assertIn("VEA-00042", link.get_text(" ", strip=True))
+        self.assertEqual([label.get_text(strip=True) for label in dataset.select(".chart-label")],
+                         ["Severity", "Exploitation"])
+        legends = dataset.select(".chart-legend")
+        self.assertEqual(len(legends), 2)
+        self.assertIn("Critical 1", legends[0].get_text(" ", strip=True))
+        self.assertIn("Active 1", legends[1].get_text(" ", strip=True))
+        self.assertNotIn(source["source_fingerprint"], str(page))
+        self.assertNotIn("source_fingerprint", str(page))
+
+    def test_detail_shared_dataset_preserves_unknown_zero_and_cve_less_facts(self):
+        data = _sample()
+        source = data["advisories"][0]
+        without_cve = dict(source, uuid=str(UUID(int=2, version=4)), vea_id="VEA-00043",
+                           title="Advisory without CVE", cve_ids=[], affected_product="",
+                           source_fingerprint="b" * 64)
+        data["advisories"].append(without_cve)
+        data["vulnerabilities"][0].update(
+            cvss=None, cvss_original="", severity="Unknown", affected_products=[], weaknesses=[],
+            exploitation="Unknown", cisa_kev=None)
+        data["statistics"] = snapshot.statistics(data["advisories"], data["vulnerabilities"])
+        data["inventory"] = {"status": "disabled", "matched_cve_count": None, "matches": []}
+        page = self.detail_page(_event(snapshot=data))
+        dataset = page.select_one("#wvs-dataset")
+        self.assertIsNotNone(dataset)
+        register = dataset.select_one("#wvs-register")
+        self.assertIsNotNone(register)
+        headers = [th.get_text(strip=True) for th in register.select("thead th")]
+        cells = [cell.get_text(" ", strip=True) for cell in
+                 register.select_one("tbody tr").find_all(["th", "td"], recursive=False)]
+        values = dict(zip(headers, cells))
+        for field in ("CVSS", "Severity", "Exploitation", "CISA KEV", "Products", "Weaknesses"):
+            self.assertEqual(values[field], "Unknown")
+        text = dataset.get_text(" ", strip=True)
+        self.assertIn("None attributed", text)
+        self.assertIn("CVEs without attributed products: 1", text)
+        self.assertIn("CVEs without attributed weaknesses: 1", text)
+        self.assertIn("Inventory lookup: Disabled", text)
+        self.assertIn("Matched CVE count is unavailable.", text)
+        legends = dataset.select(".chart-legend")
+        self.assertEqual(len(legends), 2)
+        self.assertIn("High 0", legends[0].get_text(" ", strip=True))
+        self.assertIn("Unknown 1", legends[0].get_text(" ", strip=True))
+        self.assertIn("Active 0", legends[1].get_text(" ", strip=True))
+        self.assertIn("KEV listed 0", legends[1].get_text(" ", strip=True))
+        separate = dataset.select_one("#wvs-without-cve")
+        self.assertIsNotNone(separate)
+        self.assertEqual(len(separate.select("tbody tr")), 1)
+        for value in ("VEA-00043", "Advisory without CVE", "Unknown"):
+            self.assertIn(value, separate.get_text(" ", strip=True))
+        link = separate.find("a", href=lambda href: href and href.endswith(without_cve["uuid"]))
+        self.assertIsNotNone(link)
+        self.assertNotIn("Advisory without CVE", register.get_text())
+        self.assertNotIn(without_cve["source_fingerprint"], str(page))
+
+        cve_less_data = dict(
+            data, advisories=[without_cve], vulnerabilities=[],
+            statistics=snapshot.statistics([without_cve], []))
+        cve_less = self.detail_page(_event(snapshot=cve_less_data))
+        cve_less_dataset = cve_less.select_one("#wvs-dataset")
+        self.assertIsNotNone(cve_less_dataset)
+        self.assertEqual(
+            [kpi.get_text(strip=True) for kpi in cve_less_dataset.select(".record-kpi b")][:2],
+            ["1", "0"])
+        cve_less_text = cve_less.get_text(" ", strip=True)
+        self.assertNotIn("No Vulnerability Advisories eligible for inclusion", cve_less_text)
+        self.assertNotIn("No eligible advisories", cve_less_text)
+        self.assertIsNone(cve_less_dataset.select_one("#wvs-register"))
+        self.assertEqual(cve_less_dataset.select(".chart-label, .chart-legend"), [])
+        cve_less_separate = cve_less_dataset.select_one("#wvs-without-cve")
+        self.assertIsNotNone(cve_less_separate)
+        self.assertEqual(len(cve_less_separate.select("tbody tr")), 1)
+        self.assertIn("Advisory without CVE", cve_less_separate.get_text(" ", strip=True))
+
+        empty_data = dict(data, advisories=[], vulnerabilities=[], statistics=snapshot.statistics([], []))
+        empty = self.detail_page(_event(snapshot=empty_data))
+        empty_dataset = empty.select_one("#wvs-dataset")
+        self.assertIsNotNone(empty_dataset)
+        empty_text = empty.get_text(" ", strip=True)
+        self.assertEqual(empty_text.count("No Vulnerability Advisories eligible for inclusion"), 1)
+        self.assertNotIn("No eligible advisories", empty_text)
+        self.assertIsNone(empty_dataset.select_one("#wvs-register"))
+        self.assertEqual(empty_dataset.select(".chart-label, .chart-legend"), [])
+        self.assertIsNone(empty_dataset.select_one("#wvs-without-cve"))
+
+    def test_detail_recipients_preview_is_deferred_and_uses_fixed_saved_scope(self):
+        with (
+            mock.patch.object(misp_store, "list_stakeholders",
+                              side_effect=AssertionError("Unexpected recipient lookup")) as lookup,
+            mock.patch("webapp.weekly_vulnerability_summary.aggregation.build_snapshot",
+                       side_effect=AssertionError("Unexpected intelligence generation")) as generate,
+            mock.patch("notifier.email.send_email",
+                       side_effect=AssertionError("Unexpected external send")) as send,
+        ):
+            page = self.detail_page(
+                _event(audience="SOC, Threat Hunting"),
+                query={"tlp": "red", "audience": "Other", "snapshot_token": "private-token",
+                       "revision": "private-revision"})
+        buttons = page.select('button[type="button"][data-recipients-url]')
+        self.assertEqual(len(buttons), 1)
+        self.assertEqual(len(page.select("#recipients-modal")), 1)
+        self.assertEqual(page.select_one("#recipients-modal-body").get_text(strip=True), "")
+        url = urlsplit(buttons[0]["data-recipients-url"])
+        self.assertEqual(url.path, f"{PREFIX}/recipients")
+        self.assertEqual(parse_qs(url.query, strict_parsing=True), {
+            "tlp": ["amber+strict"], "audience": ["SOC", "Threat Hunting"],
+        })
+        self.assertNotIn("private-token", buttons[0]["data-recipients-url"])
+        self.assertNotIn("private-revision", buttons[0]["data-recipients-url"])
+        lookup.assert_not_called()
+        generate.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual(self.misp.mock_calls, [mock.call.get_event(EVENT_UUID, pythonify=True)])
+
+    def test_detail_recipients_url_omits_missing_audience(self):
+        page = self.detail_page(_event(audience=""))
+        button = page.select_one('button[type="button"][data-recipients-url]')
+        self.assertIsNotNone(button)
+        url = urlsplit(button["data-recipients-url"])
+        self.assertEqual(url.path, f"{PREFIX}/recipients")
+        self.assertEqual(
+            parse_qs(url.query, strict_parsing=True, keep_blank_values=True),
+            {"tlp": ["amber+strict"]})
+
+    def test_detail_unrecognised_audience_disables_preview_without_hiding_roles(self):
+        page = self.detail_page(_event(audience="SOC, Retired role"))
+        self.assertEqual(
+            [badge.get_text(strip=True) for badge in page.select('.record-hero .chip-source')],
+            ['SOC', 'Retired role'])
+        final = page.select_one("#wvs-final-review")
+        self.assertIsNotNone(final)
+        self.assertIn("Email eligibility unavailable", final.get_text(" ", strip=True))
+        self.assertIsNone(page.select_one("[data-recipients-url]"))
+        self.assertIsNone(page.select_one("#recipients-modal"))
+        self.assertIsNotNone(page.select_one("#wvs-register"))
+
+    def test_detail_approval_does_not_confirm_publication_or_delivery(self):
+        page = self.detail_page(_event(
+            review_state="approved", approved_by="reviewer@example.org"))
+        final = page.select_one("#wvs-final-review")
+        self.assertIsNotNone(final)
+        self.assertIn("Approval does not confirm MISP publication or email delivery.",
+                      final.get_text(" ", strip=True))
