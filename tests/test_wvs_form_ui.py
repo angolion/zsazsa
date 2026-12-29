@@ -15,6 +15,7 @@ from core import report_document
 from tests import test_wvs_pages
 from tests.test_wvs_pages import EVENT_UUID, PREFIX
 from tests.test_wvs_snapshot import _sample
+from webapp import misp_store
 from webapp.models import STAKEHOLDER_ROLES, TLP_LEVELS
 from webapp.weekly_vulnerability_summary import aggregation, routes, snapshot, store
 
@@ -39,6 +40,18 @@ def _empty_sample():
     return dict(
         _sample(), advisories=[], vulnerabilities=[], statistics=snapshot.statistics([], []),
         inventory={"status": "disabled", "matched_cve_count": None, "matches": []},
+    )
+
+
+WVS_PRODUCT = "Weekly vulnerability summary"
+
+
+def _recipient(name, *, role="SOC", clearance="red", products=(WVS_PRODUCT,),
+               channels=("mail-a",), uuid=None, id=None, email=""):
+    return SimpleNamespace(
+        name=name, uuid=uuid or f"uuid-{name}", id=id or f"id-{name}", role=role,
+        tlp_clearance=clearance, products=list(products),
+        notification_channels=list(channels), email=email,
     )
 
 
@@ -1881,3 +1894,201 @@ class WVSFormUI(unittest.TestCase):
                         self.assert_downgrade_modal(page, editing=editing, required=required)
                     else:
                         no_modal(page)
+
+    def recipient_response(self, people, query=None, *, status=200, channels=None,
+                           actor_error=None, lookup_error=None, smtp=True, tag=True):
+        query = {"tlp": "amber", "audience": "SOC"} if query is None else query
+        channels = [{"id": "mail-a", "type": "email", "enabled": True,
+                     "recipient": "hidden@private.test"}] if channels is None else channels
+        actor = mock.Mock(return_value="analyst@example.org", side_effect=actor_error)
+        lookup = mock.Mock(return_value=people, side_effect=lookup_error)
+        with mock.patch.object(store, "_actor", actor), \
+             mock.patch.object(misp_store, "list_stakeholders", lookup), \
+             mock.patch.multiple(config, TAG_WVS=tag, NOTIFICATION_CHANNELS=channels, create=True,
+                                 SMTP_HOST="smtp.private.test" if smtp else "",
+                                 SMTP_FROM="sender@private.test"), \
+             mock.patch("notifier.email.send_email") as send, \
+             mock.patch.object(aggregation, "build_snapshot") as build, \
+             mock.patch.multiple(store, create_draft=mock.DEFAULT, refresh_draft=mock.DEFAULT,
+                                 update_draft=mock.DEFAULT) as writes:
+            response = self.client.get(f"{PREFIX}/recipients", query_string=query)
+        self.assertEqual(response.status_code, status)
+        self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+        send.assert_not_called()
+        build.assert_not_called()
+        for write in writes.values():
+            write.assert_not_called()
+        self.assert_no_misp_io()
+        return response, BeautifulSoup(response.data, "html.parser"), lookup, actor
+
+    def test_review_recipients_are_read_only_and_not_loaded_with_the_form(self):
+        with mock.patch.object(misp_store, "list_stakeholders") as lookup:
+            new = self.form_page(f"{PREFIX}/new")
+            saved = self.saved_dataset_page(
+                _empty_sample(), date(2026, 12, 7), date(2026, 12, 13), "amber+strict",
+                audience="SOC, Incident Response",
+            )
+        lookup.assert_not_called()
+        for page, expected in ((new, []), (saved, ["SOC", "Incident Response"])):
+            with self.subTest(audience=expected):
+                review = page.select_one("#step-review")
+                audience = review.select_one("#wvs-review-audience")
+                self.assertIsNotNone(audience)
+                chips = audience.select(".chip-source")
+                self.assertEqual([c.get_text(" ", strip=True) for c in chips], expected)
+                if not expected:
+                    self.assertIn("No audience selected", audience.get_text(" ", strip=True))
+                self.assertEqual(review.select("input, select, textarea, [name], a[href*='edit']"), [])
+                button = review.select_one("#wvs-preview-recipients")
+                self.assertIsNotNone(button)
+                self.assertEqual(button.get("type"), "button")
+                self.assertFalse(button.has_attr("name"))
+                self.assertEqual(button.get("data-wvs-recipients-url"), f"{PREFIX}/recipients")
+                self.assertFalse(button.has_attr("data-recipients-url"))
+                self.assertEqual(page.select("[data-recipients-url]"), [])
+                self.assertEqual(len(page.select("#recipients-modal")), 1)
+
+    def test_recipients_filters_aliases_and_counts_selected_email_destinations(self):
+        channels = [
+            {"id": "mail-a", "type": "email", "recipient": "shared@private.test", "enabled": True},
+            {"id": "mail-b", "type": "email", "recipient": "second@private.test", "enabled": True},
+            {"id": "mail-copy", "type": "email", "recipient": "shared@private.test", "enabled": True},
+            {"id": "mail-blank", "type": "email", "recipient": " ", "enabled": True},
+            {"id": "mail-off", "type": "email", "recipient": "off@private.test", "enabled": False},
+            {"id": "mail-chat", "type": "mattermost", "recipient": "chat@private.test", "enabled": True},
+            {"id": "mail-unused", "type": "email", "recipient": "unused@private.test", "enabled": True},
+        ]
+        injection = 'Alice <img id="wvs-recipient-injection" src=x>'
+        people = [
+            _recipient(injection, role="soc", clearance="TLP:RED",
+                       channels=("mail-a", "mail-b", "mail-copy"), uuid="private-uuid",
+                       id="private-id", email="alice@private.test"),
+            _recipient("Bob", role="IR", clearance="amber-strict", channels=("mail-b", "mail-copy")),
+            _recipient("TLP blocked", clearance="amber"),
+            _recipient("Audience blocked", role="IT Security"),
+            _recipient("No channel", channels=(), email="contact@private.test"),
+            _recipient("Blank channel", channels=("mail-blank",)),
+            _recipient("Disabled channel", channels=("mail-off",)),
+            _recipient("Deleted channel", channels=("mail-deleted",)),
+            _recipient("Wrong type", channels=("mail-chat",)),
+            _recipient("Other product", products=("Vulnerability advisory",), channels=("mail-unused",)),
+            _recipient("Near miss", products=("weekly vulnerability summary",), channels=("mail-unused",)),
+        ]
+        query = MultiDict([("tlp", "amber+strict"), ("audience", "SOC"),
+                           ("audience", "Incident Response")])
+        response, page, lookup, _ = self.recipient_response(people, query, channels=channels)
+        lookup.assert_called_once_with(strict=True)
+        destinations = page.select_one("#wvs-email-destinations")
+        self.assertIsNotNone(destinations)
+        self.assertIn("Unique email destinations: 2", destinations.get_text(" ", strip=True))
+        ok = " ".join(b.get_text(" ", strip=True) for b in page.select(".delivery-ok"))
+        blocked = " ".join(b.parent.get_text(" ", strip=True) for b in page.select(".delivery-blocked"))
+        none = " ".join(b.get_text(" ", strip=True) for b in page.select(".delivery-none"))
+        self.assertEqual(len(page.select(".delivery-ok")), 2)
+        self.assertEqual(len(page.select(".delivery-blocked")), 7)
+        for name in (injection, "Bob"):
+            self.assertIn(name, ok)
+        for name in ("TLP blocked", "Audience blocked", "No channel", "Blank channel",
+                     "Disabled channel", "Deleted channel", "Wrong type"):
+            self.assertIn(name, blocked)
+        for name in ("Other product", "Near miss"):
+            self.assertIn(name, none)
+        for reason in ("tlp", "clearance", "audience", "enabled", "email"):
+            self.assertIn(reason, blocked.lower())
+        raw = response.get_data(as_text=True)
+        for secret in ("private-uuid", "private-id", "alice@private.test", "shared@private.test",
+                       "second@private.test", "off@private.test", "unused@private.test",
+                       "contact@private.test", "chat@private.test", "mail-a", "mail-b",
+                       "mail-copy", "mail-blank", "mail-off", "mail-chat", "mail-unused",
+                       "mail-deleted"):
+            self.assertNotIn(secret, raw)
+        self.assertIsNone(page.select_one("#wvs-recipient-injection"))
+        self.assertIn(injection, page.get_text(" ", strip=True))
+        self.assertNotIn(injection, raw)
+        self.assertIn("&lt;img", raw)
+
+    def test_recipients_empty_audience_no_people_and_missing_smtp_are_distinct(self):
+        person = _recipient("Eligible")
+        channels = [{"id": "mail-a", "type": "email", "enabled": True,
+                     "recipient": "destination@private.test"}]
+        cases = (
+            ("empty audience", [person], {"tlp": "amber"}, True, 0),
+            ("no stakeholders", [], {"tlp": "amber", "audience": "SOC"}, True, 0),
+            ("missing SMTP", [person], {"tlp": "amber", "audience": "SOC"}, False, 1),
+        )
+        for label, people, query, smtp, count in cases:
+            with self.subTest(case=label):
+                response, page, lookup, _ = self.recipient_response(
+                    people, query, channels=channels, smtp=smtp,
+                )
+                lookup.assert_called_once_with(strict=True)
+                text = page.get_text(" ", strip=True)
+                raw = response.get_data(as_text=True)
+                self.assertNotIn("destination@private.test", raw)
+                self.assertNotIn("mail-a", raw)
+                self.assertIn(f"Unique email destinations: {count}", text)
+                self.assertEqual(len(page.select(".delivery-ok")), count)
+                if label == "missing SMTP":
+                    self.assertIn("SMTP is not configured", text)
+                    eligible = page.select_one(".delivery-ok")
+                    self.assertIn("Eligible", eligible.get_text(" ", strip=True))
+                    continue
+                if label == "no stakeholders":
+                    self.assertIn("No stakeholders configured", text)
+                    self.assertEqual(page.select(".delivery-ok, .delivery-blocked, .delivery-none"), [])
+                    continue
+                self.assertTrue(page.select(".delivery-blocked"))
+                self.assertIn("audience", text.lower())
+
+    def test_recipients_without_configured_or_selected_channels_cannot_broadcast(self):
+        configured = [{"id": "mail-a", "type": "email", "enabled": True,
+                       "recipient": "destination@private.test"}]
+        cases = (("no configured channels", [], ("mail-a",)),
+                 ("empty selection", configured, ()))
+        for label, channels, selected in cases:
+            with self.subTest(case=label):
+                response, page, _, _ = self.recipient_response(
+                    [_recipient("Blocked", channels=selected)], channels=channels,
+                )
+                text = page.get_text(" ", strip=True)
+                self.assertIn("Unique email destinations: 0", text)
+                self.assertIn("no enabled email channel", text)
+                self.assertEqual(page.select(".delivery-ok"), [])
+                self.assertEqual(len(page.select(".delivery-blocked")), 1)
+                raw = response.get_data(as_text=True)
+                self.assertNotIn("mail-a", raw)
+                self.assertNotIn("destination@private.test", raw)
+
+    def test_recipients_reject_bad_queries_and_sanitize_failures(self):
+        malformed = (
+            {}, {"tlp": "pink"}, {"tlp": "amber", "audience": "Unknown"},
+            {"tlp": "amber", "extra": "1"},
+            MultiDict([("tlp", "amber"), ("tlp", "red")]),
+        )
+        for query in malformed:
+            with self.subTest(query=query):
+                _, _, lookup, _ = self.recipient_response([], query, status=400)
+                lookup.assert_not_called()
+        response, _, lookup, actor = self.recipient_response([], tag=False, status=503)
+        actor.assert_not_called()
+        lookup.assert_not_called()
+        self.assertIn("unavailable", response.get_data(as_text=True))
+        response, _, lookup, actor = self.recipient_response(
+            [], actor_error=PermissionError("denied"), status=403,
+        )
+        actor.assert_called_once_with()
+        lookup.assert_not_called()
+        self.assertIn("not authorized", response.get_data(as_text=True))
+        with self.assertLogs("webapp.weekly_vulnerability_summary.routes", "WARNING"):
+            response, _, lookup, actor = self.recipient_response(
+                [], actor_error=RuntimeError("sensitive actor failure"), status=503,
+            )
+        actor.assert_called_once_with()
+        lookup.assert_not_called()
+        self.assertNotIn("sensitive actor failure", response.get_data(as_text=True))
+        with self.assertLogs("webapp.weekly_vulnerability_summary.routes", "WARNING"):
+            response, _, lookup, _ = self.recipient_response(
+                [], lookup_error=RuntimeError("sensitive strict failure"), status=503,
+            )
+        lookup.assert_called_once_with(strict=True)
+        self.assertNotIn("sensitive strict failure", response.get_data(as_text=True))
