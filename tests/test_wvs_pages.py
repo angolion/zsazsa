@@ -1,4 +1,4 @@
-"""Read-only Weekly Vulnerability Summary pages."""
+"""Weekly Vulnerability Summary pages and review-action contracts."""
 
 import tempfile
 import unittest
@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 from flask import Flask, render_template, url_for
 from pymisp import MISPEvent, PyMISP
 from requests.exceptions import ConnectionError
+from werkzeug.datastructures import MultiDict
 
 import config
 from tests import test_config_form
@@ -21,6 +22,10 @@ from webapp.weekly_vulnerability_summary import bp, rendering, snapshot, store
 
 PREFIX = "/products/weekly-vulnerability-summary"
 EVENT_UUID = "0c1d6a8e-61b4-4f0b-9a55-1f4f1d2f0a01"
+REVIEW_WRITES = (
+    "submit", "return_for_refinement", "reject", "reopen",
+    "approve_draft", "approve_reviewed",
+)
 
 
 def _event(event_uuid=EVENT_UUID, **fields):
@@ -405,9 +410,7 @@ class WVSPages(unittest.TestCase):
                 self.assertEqual(len(edit), 1 if state == "draft" else 0)
                 if edit:
                     self.assertEqual(edit[0].get_text(" ", strip=True), "Edit draft")
-                self.assertFalse(page.select(
-                    f'form[action*="{PREFIX}"], [formaction*="{PREFIX}"], '
-                    '#wvs-final-review form, #wvs-final-review [name="action"]'))
+                self.assert_review_actions(page, state, publisher=False, stale=True)
 
     def test_detail_final_review_shows_explicit_missing_values(self):
         page = self.detail_page(_event(audience="", executive_assessment=""))
@@ -623,3 +626,314 @@ class WVSPages(unittest.TestCase):
         self.assertIsNotNone(final)
         self.assertIn("Approval does not confirm MISP publication or email delivery.",
                       final.get_text(" ", strip=True))
+
+    def review_summary(self, **fields):
+        return store._wvs_ns(_event(**fields))
+
+    def review_page(self, summary, *, publisher=True):
+        with mock.patch.object(store, "get_wvs", return_value=summary) as get_wvs, \
+             mock.patch.object(misp_session, "current_user_can_publish", return_value=publisher):
+            response = self.client.get(f"{PREFIX}/{EVENT_UUID}")
+        self.assertEqual(response.status_code, 200)
+        get_wvs.assert_called_once_with(EVENT_UUID)
+        self.assertEqual(self.misp.mock_calls, [])
+        return BeautifulSoup(response.data, "html.parser")
+
+    def assert_review_actions(self, page, state, *, revision=None, publisher=True,
+                              complete=True, stale=False):
+        expected = {"draft": ("submit", "reject", "approve"),
+                    "pending-review": ("return", "reject", "approve"),
+                    "rejected": ("reopen",), "approved": ()}[state]
+        url = f"{PREFIX}/{EVENT_UUID}/review"
+        final = page.select_one("#wvs-final-review")
+        self.assertIsNotNone(final)
+        self.assertEqual((final.find("form"), final.find_parent("form")), (None, None))
+        self.assertEqual(page.select(f'[formaction^="{PREFIX}"]'), [])
+        forms = page.find_all(
+            "form", action=lambda action: action and action.startswith(PREFIX))
+        self.assertEqual([form.get("action") for form in forms], [url] * len(expected))
+        containers = page.select("div#wvs-review-actions")
+        if not expected:
+            self.assertEqual(containers, [])
+            self.assertEqual(page.select("[name='action'], [name='revision'], [name='reason'], [name='confirm_stale']"), [])
+            return
+        self.assertEqual(len(containers), 1)
+        actions = containers[0]
+        self.assertEqual((actions.find_parent("section"), actions.find_parent(id="wvs-final-review")), (None, None))
+        forms = actions.find_all("form")
+        self.assertEqual(len(forms), len(expected))
+        seen, revision_values = set(), set()
+        for form in forms:
+            self.assertIsNone(form.find_parent("form"))
+            self.assertEqual((form.get("method", "").lower(), form.get("action")), ("post", url))
+            hidden = form.select('input[type="hidden"][name="revision"]')
+            buttons = form.select('button[name="action"]')
+            self.assertEqual((len(hidden), len(buttons)), (1, 1))
+            button = buttons[0]
+            value = hidden[0].get("value", "")
+            self.assertTrue(value and not hidden[0].has_attr("disabled"))
+            if revision is not None:
+                self.assertEqual(value, revision)
+            revision_values.add(value)
+            self.assertEqual(form.select('[name="csrf_token"]'), [])
+            self.assertEqual((button.get("type", "submit"), button.get("formaction")), ("submit", None))
+            action = button.get("value")
+            seen.add(action)
+            disabled = ((action == "submit" and not complete)
+                        or (action == "approve" and (not complete or not publisher)))
+            self.assertEqual(button.has_attr("disabled"), disabled)
+            reasons = form.select('[name="reason"]')
+            confirmations = form.select('[name="confirm_stale"]')
+            warnings = [element.get("data-submit-confirm", "").strip()
+                        for element in (form, button) if element.has_attr("data-submit-confirm")]
+            self.assertEqual(
+                (len(reasons), len(confirmations), len(warnings)),
+                (int(action == "reject"), int(action == "approve" and stale),
+                 int(action in {"approve", "reject"})))
+            if action == "reject":
+                reason = reasons[0]
+                self.assertEqual((reason.has_attr("required"), reason.get("value", "").strip(),
+                                  reason.get_text().strip()), (False, "", ""))
+            if action == "approve" and stale:
+                checkbox = confirmations[0]
+                self.assertEqual((checkbox.name, checkbox.get("type"), checkbox.get("value"),
+                                  checkbox.has_attr("required"), checkbox.has_attr("checked")),
+                                 ("input", "checkbox", "1", True, False))
+            warning = ("does not publish to MISP or send email" if action == "approve" else
+                       "Reject this summary?" if action == "reject" else "")
+            if warning:
+                self.assertIn(warning, warnings[0])
+        self.assertEqual((seen, len(seen)), (set(expected), len(forms)))
+        self.assertEqual(len(revision_values), 1)
+
+    def review_data(self, page, selected, **changes):
+        button = page.select_one(f'#wvs-review-actions button[name="action"][value="{selected}"]')
+        self.assertIsNotNone(button)
+        form = button.find_parent("form")
+        revision = form.select_one('input[type="hidden"][name="revision"]')
+        token = page.select_one('meta[name="csrf-token"]')
+        self.assertIsNotNone(revision)
+        self.assertIsNotNone(token)
+        data = MultiDict((
+            ("action", selected), ("revision", revision.get("value", "")),
+            ("csrf_token", token.get("content", ""))))
+        for name, value in changes.items():
+            data.poplist(name)
+            if value is not None:
+                data[name] = value
+        return data
+
+    def post_review(self, data, summary, *, actor_error=None, get_error=None,
+                    errors=None, results=None, publisher=True):
+        with mock.patch.multiple(
+            store, _actor=mock.DEFAULT, get_wvs=mock.DEFAULT,
+            **{name: mock.DEFAULT for name in REVIEW_WRITES}) as writes, \
+             mock.patch.object(misp_session, "current_user_can_publish", return_value=publisher), \
+             mock.patch("webapp.weekly_vulnerability_summary.aggregation.build_snapshot") as build, \
+             mock.patch("notifier.email.send_email") as send:
+            writes["_actor"].configure_mock(
+                return_value="analyst@example.org", side_effect=actor_error)
+            writes["get_wvs"].configure_mock(
+                return_value=summary, side_effect=get_error)
+            for name in REVIEW_WRITES:
+                writes[name].configure_mock(
+                    return_value=(results or {}).get(name, EVENT_UUID),
+                    side_effect=(errors or {}).get(name))
+            response = self.client.post(f"{PREFIX}/{EVENT_UUID}/review", data=data)
+        self.assertEqual((build.mock_calls, send.mock_calls, self.misp.mock_calls), ([], [], []))
+        return response, writes
+
+    def assert_review_error(self, data, summary, status, **kwargs):
+        response, writes = self.post_review(data, summary, **kwargs)
+        self.assertEqual(response.status_code, status)
+        for name in REVIEW_WRITES:
+            writes[name].assert_not_called()
+        return response, writes
+
+    def test_detail_review_controls_reflect_revision_publisher_and_completeness(self):
+        for state in ("draft", "pending-review"):
+            summary = self.review_summary(review_state=state)
+            for publisher in (True, False):
+                with self.subTest(state=state, publisher=publisher):
+                    page = self.review_page(summary, publisher=publisher)
+                    self.assert_review_actions(page, state, revision=summary.revision, publisher=publisher)
+        for fields in ({"audience": ""}, {"executive_assessment": ""}, {"audience": "SOC, Retired role"}):
+            with self.subTest(incomplete=fields):
+                summary = self.review_summary(**fields)
+                page = self.review_page(summary)
+                self.assert_review_actions(page, "draft", revision=summary.revision, complete=False)
+
+    def test_review_post_dispatches_all_transitions_with_exact_revision(self):
+        cases = (
+            ("draft submit", "draft", {}, "submit", "submit", {}),
+            ("draft reject", "draft", {}, "reject", "reject", {}),
+            ("draft reject blank", "draft", {}, "reject", "reject", {"reason": ""}),
+            ("draft approve", "draft", {}, "approve", "approve_draft", {}),
+            ("pending return", "pending-review", {}, "return", "return_for_refinement", {}),
+            ("pending reject", "pending-review", {}, "reject", "reject", {"reason": "Needs more evidence"}),
+            ("pending approve", "pending-review", {}, "approve", "approve_reviewed", {}),
+            ("rejected reopen", "rejected", {}, "reopen", "reopen", {}),
+            ("stale draft approve", "draft", {"assessment_stale": True},
+             "approve", "approve_draft", {"confirm_stale": "1"}),
+            ("stale pending approve", "pending-review", {"assessment_stale": True},
+             "approve", "approve_reviewed", {"confirm_stale": "1"}),
+        )
+        for label, state, extra, action, helper, posted in cases:
+            with self.subTest(label):
+                summary = self.review_summary(review_state=state, **extra)
+                data = self.review_data(self.review_page(summary), action, **posted)
+                response, writes = self.post_review(data, summary)
+                self.assertEqual(response.status_code, 303)
+                location = urlsplit(response.headers["Location"])
+                self.assertEqual((location.path, location.query, location.fragment),
+                                 (f"{PREFIX}/{EVENT_UUID}", "", ""))
+                kwargs = ({"reason": posted.get("reason", "")} if action == "reject" else
+                          {"confirm_stale": "confirm_stale" in posted} if action == "approve" else {})
+                writes[helper].assert_called_once_with(EVENT_UUID, summary.revision, **kwargs)
+                if action == "approve":
+                    self.assertIs(writes[helper].call_args.kwargs["confirm_stale"], kwargs["confirm_stale"])
+                for name in REVIEW_WRITES:
+                    if name != helper:
+                        writes[name].assert_not_called()
+
+    def test_review_post_rejects_malformed_duplicate_and_protected_fields(self):
+        summary = self.review_summary()
+        page = self.review_page(summary)
+        cases = (
+            ("missing action", "submit", {"action": None}, None),
+            ("missing revision", "submit", {"revision": None}, None),
+            ("empty revision", "submit", {"revision": ""}, None),
+            ("blank action", "submit", {"action": ""}, None),
+            ("unknown action", "submit", {"action": "publish"}, None),
+            ("duplicate action", "submit", {}, ("action", "reject")),
+            ("duplicate revision", "submit", {}, ("revision", summary.revision)),
+            ("duplicate csrf", "submit", {}, ("csrf_token", "second-token")),
+            ("extra field", "submit", {"unexpected": "value"}, None),
+            ("reason outside reject", "submit", {"reason": "Not allowed"}, None),
+            ("confirmation outside approval", "submit", {"action": "reject", "confirm_stale": "1"}, None),
+            ("confirmation on fresh approval", "submit", {"action": "approve", "confirm_stale": "1"}, None),
+        )
+        for label, selected, changes, extra in cases:
+            with self.subTest(label):
+                data = self.review_data(page, selected, **changes)
+                if extra:
+                    data.add(*extra)
+                self.assert_review_error(data, summary, 400)
+        for field in ("review_state", "approved_by", "creator", "actor"):
+            with self.subTest(protected=field):
+                data = self.review_data(page, "submit", **{field: "forged"})
+                self.assert_review_error(data, summary, 400)
+        stale = self.review_summary(assessment_stale=True)
+        stale_page = self.review_page(stale)
+        for value in ("", "0", "true", "01", "1 "):
+            with self.subTest(confirmation=value):
+                data = self.review_data(stale_page, "approve", confirm_stale=value)
+                self.assert_review_error(data, stale, 400)
+        data = self.review_data(stale_page, "reject", confirm_stale="1")
+        self.assert_review_error(data, stale, 400)
+        for action, field, value in (("approve", "confirm_stale", "1"), ("reject", "reason", "first")):
+            with self.subTest(duplicate=field):
+                data = self.review_data(stale_page, action, **{field: value})
+                data.add(field, value)
+                self.assert_review_error(data, stale, 400)
+
+    def test_review_post_maps_csrf_actor_and_publisher_denials(self):
+        summary = self.review_summary()
+        page = self.review_page(summary)
+        for label, token in (("missing", None), ("wrong", "wrong-token")):
+            with self.subTest(csrf=label):
+                data = self.review_data(page, "submit", csrf_token=token)
+                _, writes = self.assert_review_error(data, summary, 403)
+                self.assertEqual(writes["get_wvs"].mock_calls, [])
+                self.assertEqual(writes["_actor"].mock_calls, [])
+        data = self.review_data(page, "submit")
+        response, _ = self.assert_review_error(data, summary, 403, actor_error=PermissionError("sensitive actor detail"))
+        self.assertNotIn("sensitive actor detail", response.get_data(as_text=True))
+        for state in ("draft", "pending-review"):
+            with self.subTest(preflight=state):
+                summary = self.review_summary(review_state=state, assessment_stale=True)
+                data = self.review_data(self.review_page(summary), "approve", confirm_stale="1")
+                self.assert_review_error(data, summary, 403, publisher=False)
+        cases = (
+            ("draft", {}, "approve", "approve_draft", {"confirm_stale": False}),
+            ("pending-review", {}, "approve", "approve_reviewed", {"confirm_stale": False}),
+            ("rejected", {"rejection_reason": "Needs work"}, "reopen", "reopen", {}),
+        )
+        for state, extra, action, helper, kwargs in cases:
+            with self.subTest(late=state):
+                summary = self.review_summary(review_state=state, **extra)
+                data = self.review_data(self.review_page(summary), action)
+                message = f"sensitive {action} detail"
+                response, writes = self.post_review(data, summary, errors={helper: PermissionError(message)})
+                self.assertEqual(response.status_code, 403)
+                writes[helper].assert_called_once_with(EVENT_UUID, summary.revision, **kwargs)
+                if action == "approve":
+                    self.assertIs(writes[helper].call_args.kwargs["confirm_stale"], False)
+                for name in REVIEW_WRITES:
+                    if name != helper:
+                        writes[name].assert_not_called()
+                self.assertNotIn(message, response.get_data(as_text=True))
+
+    def test_review_post_rejects_state_revision_and_completeness_conflicts(self):
+        summary = self.review_summary()
+        page = self.review_page(summary)
+        for label, action, revision in (
+            ("wrong revision", "submit", "outdated"),
+            ("wrong state", "return", summary.revision),
+        ):
+            with self.subTest(label):
+                data = self.review_data(page, "submit", action=action, revision=revision)
+                self.assert_review_error(data, summary, 409)
+        approved = self.review_summary(review_state="approved", approved_by="reviewer@example.org")
+        data = self.review_data(page, "submit", revision=approved.revision)
+        self.assert_review_error(data, approved, 409)
+        stale = self.review_summary(assessment_stale=True)
+        data = self.review_data(self.review_page(stale), "approve", revision="outdated", confirm_stale="1")
+        self.assert_review_error(data, stale, 409)
+        for fields in ({"audience": ""}, {"executive_assessment": ""}, {"audience": "SOC, Retired role"}):
+            for action in ("submit", "approve"):
+                with self.subTest(fields=fields, action=action):
+                    summary = self.review_summary(**fields)
+                    data = self.review_data(self.review_page(summary), action)
+                    self.assert_review_error(data, summary, 409)
+        summary = self.review_summary(review_state="pending-review", audience="SOC, Retired role")
+        data = self.review_data(self.review_page(summary), "approve")
+        self.assert_review_error(data, summary, 409)
+        for state in ("draft", "pending-review"):
+            with self.subTest(stale=state):
+                summary = self.review_summary(review_state=state, assessment_stale=True)
+                data = self.review_data(self.review_page(summary), "approve")
+                self.assert_review_error(data, summary, 409)
+
+    def test_review_post_maps_unavailable_races_and_sanitizes_backend_failures(self):
+        summary = self.review_summary()
+        data = self.review_data(self.review_page(summary), "submit")
+        with mock.patch.object(config, "TAG_WVS", None):
+            self.assert_review_error(data, summary, 503)
+        self.assert_review_error(data, None, 404)
+        for error, status in (
+            (store.WVSStateChanged("sensitive race detail"), 409),
+            (ValueError("sensitive late conflict"), 409),
+            (store.WVSUpdateError("sensitive uncertain write"), 503),
+            (RuntimeError("sensitive backend detail"), 503),
+            (ConnectionError("sensitive transport detail"), 503),
+        ):
+            with self.subTest(error=type(error).__name__):
+                response, writes = self.post_review(data, summary, errors={"submit": error})
+                self.assertEqual(response.status_code, status)
+                writes["submit"].assert_called_once_with(EVENT_UUID, summary.revision)
+                self.assertNotIn(str(error), response.get_data(as_text=True))
+                self.assertTrue(response.data.strip())
+        wrong_uuid = str(UUID(int=2, version=4))
+        response, writes = self.post_review(data, summary, results={"submit": wrong_uuid})
+        self.assertEqual(response.status_code, 503)
+        writes["submit"].assert_called_once_with(EVENT_UUID, summary.revision)
+        self.assertNotIn(wrong_uuid, response.get_data(as_text=True))
+        for error in (
+            RuntimeError("sensitive read detail"),
+            ValueError("sensitive stored detail"),
+            ConnectionError("sensitive read transport"),
+        ):
+            with self.subTest(read_error=type(error).__name__):
+                response, _ = self.assert_review_error(data, summary, 503, get_error=error)
+                self.assertNotIn(str(error), response.get_data(as_text=True))
