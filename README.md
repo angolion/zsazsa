@@ -54,7 +54,7 @@ The dashboard gives an **operational overview**: pipeline state, active requirem
 
 ### Stakeholders
 
-A stakeholder is linked to an organisation and has an internal or external role, contact details, a TLP clearance, product subscriptions and delivery preferences. Stakeholders own PIRs and GIRs or are in their distribution, and the list can be exported as Markdown. A stakeholder's page puts the scope items of those PIRs and GIRs beside the focus points, each a link to its line in the scope and focus points statistics.
+A stakeholder is linked to an organisation and has an internal or external role, contact details, a TLP clearance, product subscriptions and delivery preferences. Stakeholders own PIRs and GIRs or are in their distribution, and the list can be exported as Markdown. Other tools can manage and export them through the [API](API.md#stakeholders). A stakeholder's page puts the scope items of those PIRs and GIRs beside the focus points, each a link to its line in the scope and focus points statistics.
 
 ![docs/2-stakeholders.png](docs/2-stakeholders.png)
 
@@ -172,7 +172,7 @@ Each profile builds a **Diamond Model** view of the actor across adversary, infr
 
 ![docs/x-threatactorprofile2.png](docs/x-threatactorprofile2.png)
 
-The infrastructure you observed goes in an indicator feed, and a profile can embed one or more of them.
+The infrastructure you observed goes in an indicator feed, and a profile can embed one or more of them. Other tools can create and change draft profiles through the [API](API.md#threat-actor-profiles).
 
 ![docs/x-threatactorprofile3.png](docs/x-threatactorprofile3.png)
 
@@ -186,7 +186,7 @@ The **Overview** has the summary, a chart of when the activity was seen, and the
 
 **Profile** has the written parts: executive summary, scope and scale, primary threat to the organisation, current status, top recommendations and target information. **Build with AI** saves the form and has the AI write the parts ticked under the arrow beside it, citing the sources by number. The empty parts and the AI drafts nobody changed are ticked; tick a part you wrote to have it written again after sources were added or removed. It reads all sources unless you untick some there, and reads more of a source the more relevant it is rated. A part it wrote is marked as an AI draft, and as edited once you change it. **Analysis** says how far the analysis is, Initial, Ongoing or Completed, and is the analysis field of the campaign's event in MISP. **Attributed to** takes threat actors from the galaxies, or a name of your own.
 
-A campaign starts with the TLP of its strictest source and cannot go below it. It is reviewed, approved and sent like the other products. Approving writes the indicators you kept to the campaign's own MISP event. An approved campaign is locked; **Reopen** puts it back to a draft, and approving it again sends it as an update. Flash intel alerts and vulnerability advisories can be linked to it, or started from it with its sources filled in.
+A campaign starts with the TLP of its strictest source and cannot go below it. It is reviewed, approved and sent like the other products. Approving writes the indicators you kept to the campaign's own MISP event. An approved campaign is locked; **Reopen** puts it back to a draft, and approving it again sends it as an update. Flash intel alerts and vulnerability advisories can be linked to it, or started from it with its sources filled in. Other tools can start a campaign, add sources and write the profile through the [API](API.md#campaign-profiles).
 
 **MISP collections** keeps a collection of type Campaign for the campaign on each MISP server its sources come from, as a collection only holds what is on its own server. The **Collection** column on Sources and on Context and indicators has a box per server, in the colour of that server, and everything is ticked to begin with. The tab asks each server what it has, shows the events, context elements and indicators behind each bar, and says whether the collection is in sync. **Create collection** makes it, for your organisation only, and **Sync** adds and takes out what differs. Members other people added in MISP are left alone, and zsazsa never deletes a collection. MISP 2.5 keeps events and galaxy clusters in a collection; indicators and the analysis state need MISP 3, so until then the indicator boxes are kept and wait. A TLP:RED campaign only gets a collection on zsazsa's own MISP. The API key of a collection source needs the `perm_modify` permission for this.
 
@@ -528,17 +528,33 @@ With the [API](API.md) switched on, under Settings, Connections, API, the client
 
 The server makes these calls to zsazsa's API on the same host, with the analyst's own key. The checks are those of the API, and the key's role needs **Add**, **Modify Org** and **Tagger** to change anything. It finds the API at `ZSAZSA_BIND` and `ZSAZSA_PORT`, or else at 127.0.0.1 and `PORT`, so set those two variables for the server as well when the web app runs with them. Sending a notification to the stakeholders stays with zsazsa's pages and the API.
 
-A requirement has no TLP and counts as TLP:AMBER, so these tools refuse when `MCP_MAX_TLP` is lower. `requirement_matches` leaves out the events above `MCP_MAX_TLP` and those of MISP servers whose "Analyse its events" is off.
+A requirement has no TLP and counts as TLP:AMBER, so these tools refuse when `MCP_MAX_TLP` or the API's `API_MAX_TLP` is lower. `requirement_matches` leaves out the events above either limit and those of MISP servers whose "Analyse its events" is off.
+
+### Stakeholders and products
+
+Through the API as well, the client can manage the stakeholders, and make and change some products until they are approved or published.
+
+| Tool | What it does |
+|---|---|
+| `stakeholder_options` | What the fields of a stakeholder can be given, with the organisations and notification channels |
+| `list_stakeholders`, `get_stakeholder`, `export_stakeholders` | The stakeholders, with the filters of their page, one of them in full, or them as Markdown |
+| `create_stakeholder`, `update_stakeholder`, `delete_stakeholder` | Registers, changes or deletes one |
+| `create_detection_request`, `update_detection_request` | Makes or changes a detection engineering request |
+| `create_campaign_profile`, `add_campaign_sources`, `remove_campaign_source`, `update_campaign_profile` | Starts a campaign profile from stories `search_stories` found, changes its sources, and writes the profile |
+| `create_threat_actor_profile`, `update_threat_actor_profile` | Makes or changes a threat actor profile |
+| `delete_product` | Deletes a draft campaign profile or threat actor profile for good |
+
+A stakeholder counts as TLP:AMBER, as a requirement does. The server sets no TLP above `MCP_MAX_TLP` on a product and does not change one that is above it. A campaign takes the TLP of its strictest source, so when a source makes it stricter than `MCP_MAX_TLP`, the answer has only its uuid and TLP. Approving, publishing and sending a product stay with zsazsa's pages; reading products stays with `search_products` and `get_record`.
 
 ### Who may ask, and what they see
 
-The analyst puts their own MISP authkey in the client configuration as `ZSAZSA_MISP_AUTHKEY`. On every tool call the server asks the MISP in `MISP_WEBAPP_URL` whose key it is, so a revoked key or a disabled account stops working at once. Without a key MISP accepts, the server answers nothing. The key's user has to be in the organisation of `MISP_WEBAPP_KEY`, which zsazsa's records belong to, as for the [API](API.md). It sees what the web interface shows: products and stories are read with zsazsa's own keys. Each call is in the audit log under the analyst's email, with its arguments and the number of results, not the content.
+The analyst puts their own MISP authkey in the client configuration as `ZSAZSA_MISP_AUTHKEY`. On every tool call the server asks the MISP in `MISP_WEBAPP_URL` whose key it is, so a revoked key or a disabled account stops working at once. Without a key MISP accepts, the server answers nothing. The key's user has to be in the organisation of `MISP_WEBAPP_KEY`, which zsazsa's records belong to, as for the [API](API.md). It sees what the web interface shows: products and stories are read with zsazsa's own keys. Each call is in the audit log under the analyst's email, with its arguments and the number of results, not the content. For a stakeholder it has the names of the fields, not the contact details in them.
 
 **`MCP_MAX_TLP`**, under Settings, System, MCP server, is the most restrictive TLP the server hands out, TLP:AMBER by default. A product counts at the strictest of its TLP tags and its TLP field, a story at its strictest TLP tag, and an event without one as TLP:AMBER. Records above the ceiling are left out and only counted. Whatever the server does return can reach the model the analyst's client uses, so set it to what your organisation allows to go to that model.
 
 Another MISP server is only searched when its "Analyse its events" is on under Collection sources, as that is where you agree to its text going to a model; the coverage block names the servers left out.
 
-Article text is written by others and an article can contain text meant to steer a model. The server returns it as data and tells the client so. The tools that change a requirement are marked as such, so a client can ask you before it uses one. Leave that question on: a requirement decides what zsazsa makes alerts and briefings about. Without the API, or with a key whose role lacks the permissions above, the server changes nothing.
+Article text is written by others and an article can contain text meant to steer a model. The server returns it as data and tells the client so. The tools that write are marked as such, so a client can ask you before it uses one. Leave that question on: a requirement decides what zsazsa makes alerts and briefings about, and a stakeholder what it is sent. Without the API, or with a key whose role lacks the permissions above, the server changes nothing.
 
 ### Setting up a client
 
@@ -621,6 +637,7 @@ The **asset database** is a CSV file of `"Supplier","Product","Version"` rows (u
 | `RULEZET_ENABLED` | Whether the Rulezet integration is on (on) |
 | `RULEZET_URL` | Base URL of a [Rulezet](https://rulezet.org) instance, searched by CVE or ATT&CK technique and used to validate a detection request's draft rule. Empty disables it |
 | `API_ENABLED` | Whether the [API](API.md) is on (off) |
+| `API_MAX_TLP` | The most restrictive TLP the API hands out: `clear`, `green`, `amber`, `amber+strict` (default) or `red`. PIRs, GIRs and stakeholders count as `amber` |
 | `ASSET_INVENTORY_ENABLED` | Only make an advisory for a CVE in a product of the asset inventory |
 | `ASSET_INVENTORY_FILE` | The asset inventory CSV file |
 | `ASSET_INVENTORY_REFRESH_MINUTES` | How often the file is read again |

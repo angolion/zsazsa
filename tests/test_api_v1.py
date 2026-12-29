@@ -1,5 +1,5 @@
-"""The API under /api/v1: detection engineering requests, and the lists of
-the flash intel alerts, vulnerability advisories and daily briefings.
+"""The API under /api/v1: detection engineering requests, the lists of the
+other products, and the description of it all.
 
 A caller signs in with the MISP key of its own user, and every MISP call made
 for it uses that key. So this pins who is let in, and as whom: no key or a
@@ -18,6 +18,7 @@ written.
 """
 
 import json
+import re
 import tempfile
 import threading
 import unittest
@@ -30,9 +31,11 @@ import requests
 from pymisp import MISPEvent, PyMISP
 
 import config
-from webapp import audit, collection_cache, create_app, job_store, misp_session, misp_store
+from webapp import audit, campaigns, collection_cache, create_app, job_store, misp_session, misp_store
 from webapp.models import TLP_LEVELS
+# One import each: gitleaks takes the second of two module names on one import line for an API key.
 from webapp.routes import api_v1
+from webapp.routes import api_v1_products
 
 UUID = "5f0c7a3e-1b2c-4d5e-8f90-a1b2c3d4e5f6"
 NEW_UUID = "9d2b6c1e-4f3a-4b8e-a7d5-0c1e2f3a4b5c"
@@ -97,15 +100,37 @@ def _briefing(n, **fields):
                     title=f"Briefing {n}", **fields)
 
 
+def _tap(n, **fields):
+    return _product(misp_store._tap_obj, misp_store._tap_ns, n, tap_id=f"TAP-0000{n}", title=f"Profile {n}",
+                    **fields)
+
+
+def _campaign(n, **fields):
+    return _product(campaigns._object, campaigns._campaign_ns, n, cp_id=f"CP-0000{n}", title=f"Campaign {n}",
+                    **fields)
+
+
+def _feed(n, **fields):
+    return _product(misp_store._indicator_feed_obj, misp_store._indicator_feed_ns, n, feed_id=f"FEED-0000{n}",
+                    name=f"Feed {n}", **fields)
+
+
 # Each list: the key it returns its products under, its filters, the schema of
 # a product in the description, and a product to hold the schema to.
 LISTS = {
     "/detection-engineering/requests": ("requests", api_v1._DER_FILTERS, "Request", lambda: api_v1._der_json(_der())),
-    "/flash-intel-alerts": ("alerts", api_v1._FIA_FILTERS, "AlertSummary", lambda: api_v1._fia_json(_fia(1))),
-    "/vulnerability-advisories": ("advisories", api_v1._VEA_FILTERS, "AdvisorySummary",
-                                  lambda: api_v1._vea_json(_vea(1))),
-    "/daily-briefings": ("briefings", api_v1._BRIEFING_FILTERS, "BriefingSummary",
-                         lambda: api_v1._briefing_json(_briefing(1))),
+    "/flash-intel-alerts": ("alerts", api_v1_products._FIA_FILTERS, "AlertSummary",
+                            lambda: api_v1_products._fia_json(_fia(1))),
+    "/vulnerability-advisories": ("advisories", api_v1_products._VEA_FILTERS, "AdvisorySummary",
+                                  lambda: api_v1_products._vea_json(_vea(1))),
+    "/daily-briefings": ("briefings", api_v1_products._BRIEFING_FILTERS, "BriefingSummary",
+                         lambda: api_v1_products._briefing_json(_briefing(1))),
+    "/threat-actor-profiles": ("profiles", api_v1_products._TAP_FILTERS, "ThreatActorProfileSummary",
+                               lambda: api_v1_products._tap_json(_tap(1))),
+    "/campaign-profiles": ("campaigns", api_v1_products._CAMPAIGN_FILTERS, "CampaignSummary",
+                           lambda: api_v1_products._campaign_json(_campaign(1))),
+    "/indicator-feeds": ("feeds", api_v1_products._FEED_FILTERS, "IndicatorFeedSummary",
+                         lambda: api_v1_products._feed_json(_feed(1))),
 }
 
 
@@ -679,17 +704,64 @@ class ProductLists(Api):
         self.assertError(reply, 503, "alerts")
 
 
+class TheTlpLimit(Api):
+    """API_MAX_TLP caps what leaves the API, amber+strict unless set. A request
+    above it is not there, and none is made or changed to above it. PIRs, GIRs
+    and stakeholders count as TLP:AMBER."""
+
+    def test_a_request_above_it_is_not_there(self):
+        self.stored[UUID] = _der(tlp="red")
+        self.assertError(self.call("GET", f"/{UUID}"), 404)
+        self.assertEqual(self.call("GET").get_json()["withheld_above_tlp"], 1)
+        self.assertError(self.call("PATCH", f"/{UUID}", json={"priority": "Low"}), 404)
+        misp_store._write_der.assert_not_called()
+        with mock.patch.object(config, "API_MAX_TLP", "red", create=True):
+            self.assertEqual(self.call("GET", f"/{UUID}").status_code, 200)
+
+    def test_none_is_made_or_changed_to_above_it(self):
+        self.assertError(self.call("POST", json={"title": "Detect it", "tlp": "red"}), 422, "TLP:AMBER+STRICT")
+        self.assertError(self.call("PATCH", f"/{UUID}", json={"tlp": "red"}), 422, "tlp")
+        misp_store.create_der.assert_not_called()
+        misp_store._write_der.assert_not_called()
+        # A new request is amber, which a lower limit does not hand out either.
+        with mock.patch.object(config, "API_MAX_TLP", "green", create=True):
+            self.assertError(self.call("POST", json={"title": "Detect it"}), 422, "TLP:AMBER")
+
+    def test_a_limit_that_names_no_level_hands_out_clear_only(self):
+        self.stored[UUID] = _der(tlp="green")
+        with mock.patch.object(config, "API_MAX_TLP", "purple", create=True):
+            self.assertError(self.call("GET", f"/{UUID}"), 404)
+        self.stored[UUID] = _der(tlp="clear")
+        with mock.patch.object(config, "API_MAX_TLP", "purple", create=True):
+            self.assertEqual(self.call("GET", f"/{UUID}").status_code, 200)
+
+    def test_requirements_and_stakeholders_count_as_amber(self):
+        with mock.patch.object(config, "API_MAX_TLP", "green", create=True), \
+             mock.patch.object(misp_store, "list_pirs") as list_pirs:
+            for path in ("/pirs", "/girs/markdown", "/requirements/options", "/stakeholders", "/stakeholders/options"):
+                with self.subTest(path):
+                    reply = self.client.get("/api/v1" + path, headers={"Authorization": "caller-key"})
+                    self.assertError(reply, 403, "count as TLP:AMBER")
+        list_pirs.assert_not_called()
+        # The products are not held to it.
+        with mock.patch.object(config, "API_MAX_TLP", "green", create=True):
+            self.assertEqual(self.call("GET").status_code, 200)
+
+
 class ThePagesAndTheApiFilterAlike(Api):
     """A page and its list in the API filter through misp_store.product_filters(),
     so a filter added to a page and not to the API would work in one only."""
 
     def test_every_filter_of_a_page_is_in_its_api_list(self):
-        pages = {"/products/detection-eng/": api_v1._DER_FILTERS, "/products/flash-intel/": api_v1._FIA_FILTERS,
-                 "/products/vea/": api_v1._VEA_FILTERS, "/briefing/": api_v1._BRIEFING_FILTERS}
+        pages = {"/products/detection-eng/": api_v1._DER_FILTERS,
+                 "/products/flash-intel/": api_v1_products._FIA_FILTERS,
+                 "/products/vea/": api_v1_products._VEA_FILTERS, "/briefing/": api_v1_products._BRIEFING_FILTERS,
+                 "/products/campaigns/": api_v1_products._CAMPAIGN_FILTERS}
         with mock.patch.object(misp_store, "list_ders", return_value=[]), \
              mock.patch.object(misp_store, "list_fias", return_value=[]), \
              mock.patch.object(misp_store, "list_veas", return_value=[]), \
              mock.patch.object(misp_store, "list_briefings", return_value=[]), \
+             mock.patch.object(campaigns, "list_campaigns", return_value=[]), \
              mock.patch.object(job_store, "by_entity", return_value={}):
             for path, filters in pages.items():
                 with self.subTest(path), \
@@ -721,8 +793,7 @@ class TheDescription(unittest.TestCase):
              mock.patch.multiple(config, create=True, DB_FILE=f"{tmp}/test.db", LOG_FILE=f"{tmp}/test.log"), \
              mock.patch.object(collection_cache, "start_worker"):
             app = create_app()
-        served = {(str(rule).removeprefix("/api/v1").replace("<uuid:uuid>", "{uuid}")
-                   .replace("<uuid:item>", "{item}"), method.lower())
+        served = {(re.sub(r"<uuid:(\w+)>", r"{\1}", str(rule).removeprefix("/api/v1")), method.lower())
                   for rule in app.url_map.iter_rules() if rule.endpoint.startswith("api_v1.")
                   and rule.endpoint not in ("api_v1.openapi", "api_v1.docs")
                   for method in rule.methods - {"HEAD", "OPTIONS"}}
@@ -751,7 +822,8 @@ class TheDescription(unittest.TestCase):
             with self.subTest(path):
                 returned = self.spec["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]
                 listed = self.schemas[returned["schema"]["$ref"].rsplit("/", 1)[-1]]["properties"]
-                self.assertEqual(set(listed), {key, "page", "limit", "total"})
+                # Each of these lists products, and counts those above API_MAX_TLP.
+                self.assertEqual(set(listed), {key, "page", "limit", "total", "withheld_above_tlp"})
                 self.assertEqual(set(self.schemas[schema]["properties"]), set(record()))
 
     def test_its_choices_are_those_of_the_code(self):

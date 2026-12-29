@@ -2540,12 +2540,8 @@ def _indicator_feed_ns(event):
     )
 
 
-def list_indicator_feeds():
-    misp = _misp()
-    events = _search_all(misp, tags=[config.TAG_INDICATOR_FEED], pythonify=True)
-    if not events or isinstance(events, dict):
-        return []
-    result = [_indicator_feed_ns(e) for e in events]
+def list_indicator_feeds(strict=False):
+    result = [_indicator_feed_ns(e) for e in _tagged_events(config.TAG_INDICATOR_FEED, strict)]
     result.sort(key=lambda f: f.name.lower())
     return result
 
@@ -2788,12 +2784,8 @@ def _tap_ns(event):
     )
 
 
-def list_threat_actor_profiles(status=None):
-    misp = _misp()
-    events = _search_all(misp, tags=[config.TAG_THREAT_ACTOR_PROFILE], pythonify=True)
-    if not events or isinstance(events, dict):
-        return []
-    result = [_tap_ns(e) for e in events]
+def list_threat_actor_profiles(status=None, strict=False):
+    result = [_tap_ns(e) for e in _tagged_events(config.TAG_THREAT_ACTOR_PROFILE, strict)]
     if status:
         result = [t for t in result if t.status == status]
     result.sort(key=lambda t: t.tap_id)
@@ -2865,6 +2857,36 @@ _TAP_FIELDS = (
     "threat_types", "time_frame", "technology", "vendor", "external_references",
     "feedback_deadline", "author", "creator",
 )
+
+
+def tap_field_errors(data):
+    """What is wrong with the fields of a threat actor profile, one message
+    each. The profile form and the API both check with this. The galaxy values
+    are left out: one MISP does not know is kept and just not tagged."""
+    errors = []
+    if not data.get("title", "").strip():
+        errors.append("Title is required.")
+    roles = [role for role in data.get("audience", "").split(", ") if role]
+    if not roles:
+        errors.append("Select at least one audience.")
+    not_roles = [role for role in roles if role not in STAKEHOLDER_ROLES]
+    if not_roles:
+        errors.append(f"Not a stakeholder role for the audience: {', '.join(not_roles)}.")
+    if data.get("tlp", "amber") not in TLP_LEVELS:
+        errors.append(f"The TLP has to be one of: {', '.join(TLP_LEVELS)}.")
+    if data.get("source_reliability") and data["source_reliability"] not in FIA_RELIABILITIES:
+        errors.append(f"The source reliability has to be one of: {', '.join(FIA_RELIABILITIES)}, or none.")
+    if data.get("source_credibility") and data["source_credibility"] not in FIA_CREDIBILITIES:
+        errors.append(f"The source credibility has to be one of: {', '.join(FIA_CREDIBILITIES)}, or none.")
+    confidences = [value for value, _label, _meaning in ESTIMATIVE_CONFIDENCE]
+    for field, label in (("assessment_confidence", "assessment"), ("origin_confidence", "origin")):
+        if data.get(field) and data[field] not in confidences:
+            errors.append(f"The {label} confidence has to be one of: {', '.join(confidences)}, or none.")
+    types = {actor_type["name"] for actor_type in getattr(config, "THREAT_ACTOR_TYPES", [])}
+    not_types = [actor_type for actor_type in data.get("actor_types", []) if actor_type not in types]
+    if not_types:
+        errors.append(f"Not a threat actor type: {', '.join(not_types)}.")
+    return errors
 
 
 def publish_threat_actor_profile(uuid):
@@ -7327,19 +7349,23 @@ def update_der(uuid, data):
     return uuid, der.der_id
 
 
-def change_der(uuid, changes, refuse_published=False):
+def change_der(uuid, changes, refuse_published=False, hidden=None):
     """Change the fields in ``changes`` and keep what the others have stored.
 
     The request is read here, right before it is written, so that a review
     made since the caller last saw it is not written over. Returns the request
     as MISP has it afterwards, or None when there is no such request. With
-    ``refuse_published``, a published request raises ValueError.
+    ``refuse_published``, a published request raises ValueError. ``hidden``
+    says whether the caller may not see the request, which is then read as
+    there being none.
     """
     with _der_write_lock:
         event = _zsazsa_event(uuid, "zsazsa-detection-eng-request", config.TAG_DETECTION_ENG)
         if event is None:
             return None
         der = _der_ns(event)
+        if hidden and hidden(der):
+            return None
         if refuse_published and der.review_state == DER_REVIEW_APPROVED:
             raise ValueError(f"{der.der_id} is published and can no longer be changed.")
         if not changes:

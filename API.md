@@ -8,11 +8,13 @@ zsazsa describes the API in OpenAPI at `/api/v1/openapi.json`, and `/api/v1/docs
 
 The API is off until a site admin switches it on, under Settings > Connections > API (`API_ENABLED`).
 
+The same card sets the most restrictive TLP it hands out (`API_MAX_TLP`), TLP:AMBER+STRICT by default. A product, or a collected event a PIR or GIR matches, above it is left out of a list and counted in `withheld_above_tlp`, and is a `404` when it is asked for. No request or profile can be created or changed to a TLP above it. PIRs, GIRs and stakeholders have no TLP and count as TLP:AMBER, so below that their calls are a `403`, and the MCP server's PIR and GIR tools, which go through the API, stop working too.
+
 ## Signing in
 
 A tool sends the MISP API key of its own user in the `Authorization` header. zsazsa asks MISP who the key belongs to on every call, and makes each MISP call for it with that key: MISP decides what the tool may see and change, and the audit log names its user. That user has to be in the organisation of the key zsazsa stores its records with (`MISP_WEBAPP_KEY`).
 
-Give the tool a MISP user of its own. To create, change and delete, its role needs **Add**, **Modify Org** and **Tagger**, and the key must not be read-only. Modify Org is there because the records made on zsazsa's pages were saved by the user of `MISP_WEBAPP_KEY`, and Tagger because zsazsa finds its records by their tags. The tool needs neither site admin nor publish rights. A role without those three permissions can still list and read.
+Give the tool a MISP user of its own. To create, change and delete, its role needs **Add**, **Modify Org** and **Tagger**, and the key must not be read-only. Modify Org is there because the records made on zsazsa's pages were saved by the user of `MISP_WEBAPP_KEY`, and Tagger because zsazsa finds its records by their tags. The tool needs no site admin, and publish rights only to switch a stakeholder's product to automated delivery. A role without those three permissions can still list and read.
 
 ## Errors
 
@@ -26,10 +28,10 @@ An error comes back as JSON, with a code and a message that names the field when
 |---|---|
 | `400` | The body is not a JSON object |
 | `401` | No key, or one MISP refuses |
-| `403` | The key's user is in another organisation, its role lacks a permission above, or the key is read-only |
-| `404` | The record is not there, or the key cannot see it |
-| `409` | The record cannot be changed as asked, such as a published request or a PIR that is rejected |
-| `422` | A field that cannot be set, or a value that is not valid, in the body or in a filter |
+| `403` | The key's user is in another organisation, its role lacks a permission above, the key is read-only, or the API hands out less than TLP:AMBER for a PIR, GIR or stakeholder |
+| `404` | The record is not there, the key cannot see it, or it is above `API_MAX_TLP` |
+| `409` | The record cannot be changed as asked, such as a published request, a PIR that is rejected or a stakeholder that owns a requirement |
+| `422` | A field that cannot be set, or a value that is not valid, in the body or in a filter, such as a TLP above `API_MAX_TLP` |
 | `500` | Something went wrong in zsazsa; its log has the details |
 | `502` | MISP did not take the change, or not all of it, with its reason |
 | `503` | MISP cannot be reached |
@@ -99,17 +101,72 @@ A label can be bold, plain, a bullet or a heading, and a list can be on one line
 
 Each requirement gets a new id and is Pending, whatever the text says. It needs a question or topic and an intelligence level: when one of them has none, nothing is created. A text with GIRs in it is refused for `/pirs/markdown`, and the other way round. One whose question or topic zsazsa has already is skipped, so the same text can be sent again. The reply has a `result` for each, `created`, `exists` or `read`, the `fields` as they were read and `notes` on what was left out, such as a sector that is not in the galaxy. Add `"dry_run": true` to see that without creating anything.
 
-## Alerts, advisories and briefings
+## Stakeholders
 
-These can be listed, for now. Each list is newest first, filters as its page in zsazsa does, and pages with `page` and `limit`, 100 at most. A key that cannot write can list.
+What the stakeholder list and form do, and the export.
 
-| Call | Filters | Each has |
+| Call | Does |
+|---|---|
+| `POST /stakeholders` | Creates one, `201` with its `Location`. If MISP cannot read it back straight away, the reply has only `uuid` and `name` |
+| `GET /stakeholders` | Lists them by name. Filters: `type`, `role`, `organization` and `product`, as on the stakeholder page. `sort` is `name` or `role`, `dir` is `asc` or `desc`. Pages: `page` and `limit`, 100 at most |
+| `GET /stakeholders/<uuid>` | Returns one |
+| `PATCH /stakeholders/<uuid>` | Changes the fields given and keeps the others. A list or the subscriptions replace what is stored |
+| `DELETE /stakeholders/<uuid>` | Deletes it, `204`. One that owns a PIR, GIR or RFI is a `409`. MISP cannot bring it back |
+| `GET /stakeholders/markdown`, `GET /stakeholders/<uuid>/markdown` | Exports them, with the filters of the list, or one of them, as the export on the stakeholder page |
+| `GET /stakeholders/options` | What the fields can be given, with the organisations and the notification channels that are switched on |
+
+A stakeholder needs a `name`. The other fields are `stakeholder_type`, `role`, `organization`, `contacts`, `tlp_clearance`, `subscriptions`, `notification_channels`, `influence`, `interest`, `engagement_strategy` and `notes`. A new one is External, with TLP:AMBER, an influence and interest of 5 and no subscriptions, unless given. `organization` is the UUID of an organisation under Community, and `notification_channels` has the ids of channels that are switched on. A contact has a `type`, a `value` and can be `preferred`; when none is, the first one is.
+
+`subscriptions` has the product types and how each is delivered, `after-approval` or `automated`: `{"Flash intel alert": "automated"}`. Automated delivery publishes a product to the stakeholder with nobody reviewing it, so switching a product to it takes MISP's publish right, as on the form. A product that is automated already stays so for anyone. A channel that is switched off keeps its subscribers, even when a change leaves it out.
+
+A value that does not exist is a `422`, unless the stakeholder already has it. A stakeholder that comes back also has `uuid`, `organization_name`, its `quadrant` on the stakeholder matrix, the ids of the records it `owns`, `created_at` and `misp_url`.
+
+## Products
+
+The daily briefings, flash intel alerts, vulnerability advisories, threat actor profiles, campaign profiles and indicator feeds can be listed and read one by one. Each list is in the order of its page in zsazsa: newest first, except the threat actor profiles, by their id, and the indicator feeds, by name. It filters as that page does and pages with `page` and `limit`, 100 at most. A key that cannot write can list and read.
+
+| List | Filters | Each has |
 |---|---|---|
+| `GET /daily-briefings` | `review_state`, `tlp` | `date`, `story_count`, `summary` |
 | `GET /flash-intel-alerts` | `review_state`, `tlp`, `audience` | `fia_id`, `summary`, `audience` |
 | `GET /vulnerability-advisories` | `review_state`, `exploitation`, `tlp`, `audience` | `vea_id`, `cve_id`, `cvss`, `exploitation`, `summary`, `audience` |
-| `GET /daily-briefings` | `review_state`, `tlp` | `date`, `story_count`, `summary` |
+| `GET /threat-actor-profiles` | `status`, `tlp`, `audience` | `tap_id`, `status`, `summary`, `threat_actors`, `audience` |
+| `GET /campaign-profiles` | `review_state`, `status`, `tlp`, `audience` | `cp_id`, `status`, `attributed_to`, `executive_summary`, `audience` |
+| `GET /indicator-feeds` | `caching`, `tlp`, `audience` | `feed_id`, `name`, `description`, `caching`, `audience` |
 
-Each also has `uuid`, `title`, `review_state`, `tlp`, `creator`, `approved_by`, `published`, `published_at`, `created_at` and `misp_url`.
+Each also has `uuid`, `title` (`name` for a feed), `tlp`, `creator`, `created_at` and `misp_url`. All but the feeds have `published` and `published_at`, and all but the feeds and the threat actor profiles `review_state` and `approved_by`. A threat actor profile is `Draft` or `Published` in its `status`, and a campaign's `status` is what the campaign itself is doing.
+
+`GET /<list>/<uuid>` reads one, with what its page shows besides: the stories of a briefing, the notes of a threat actor profile, the sources, context, indicators and vulnerabilities of a campaign profile, and the query of a feed. A campaign profile leaves out the elements and indicators the analyst left out. A feed comes without its token, which opens its public URL to anyone who has it. `/api/v1/docs` lists the fields of each.
+
+zsazsa returns what MISP lets the key see up to `API_MAX_TLP`, drafts and rejected products included, as its pages show them. Each product has its `tlp`, and a tool that passes a product on applies it, as zsazsa does when it delivers one.
+
+### Threat actor profiles
+
+A threat actor profile can be made, changed and deleted as with its form.
+
+| Call | Does |
+|---|---|
+| `POST /threat-actor-profiles` | Creates a draft, `201` with its `Location`. If MISP cannot read it back straight away, the reply has only `uuid` and `tap_id` |
+| `PATCH /threat-actor-profiles/<uuid>` | Changes the fields given and keeps the others, so `{}` changes nothing. A list replaces what is stored |
+| `DELETE /threat-actor-profiles/<uuid>` | Deletes it, `204`. MISP cannot bring it back |
+
+A profile needs a `title` and an `audience`, and is TLP:AMBER unless given. The other fields are those of the form, as `/api/v1/docs` lists them. The galaxy values, such as `threat_actors`, `sectors` and `mitre_attack_techniques`, are tagged on the profile, and one MISP does not know is kept without a tag, as on the form. `actor_types` are the names in `THREAT_ACTOR_TYPES`, `indicator_feeds` the uuids of feeds and `linked_pir_uuid` an active PIR. A published profile is a `409`. Publishing, notifying, the notes and the feedback stay with the pages.
+
+### Campaign profiles
+
+A campaign profile can also be made, changed and deleted, as on its pages.
+
+| Call | Does |
+|---|---|
+| `POST /campaign-profiles` | Creates a draft from a `title` and, if given, the `sources` it starts from, `201` with its `Location`. Their indicators are then read in the background, as on the page |
+| `PATCH /campaign-profiles/<uuid>` | Changes the fields given and keeps the others, so `{}` changes nothing |
+| `DELETE /campaign-profiles/<uuid>` | Deletes it, `204`. MISP cannot bring it back |
+| `POST /campaign-profiles/<uuid>/sources` | Adds the `sources` it does not have yet |
+| `DELETE /campaign-profiles/<uuid>/sources/<event_uuid>` | Takes a source out, with its indicators |
+
+A source is an event on Data collection, `{"event_uuid": "...", "source_id": "..."}`: the `uuid` and `source` in the address of its page there. One that is not on Data collection is a `422`. A tool sets `title`, `status`, `analysis`, `tlp`, `audience`, `attribution`, `attribution_confidence`, `linked_pir_uuid`, `author`, `notes`, the parts of the profile (`executive_summary`, `scope_scale`, `primary_threat`, `current_status`, `recommendations` and `targeting`) and `review_state`, which can be `draft` or `pending-review`. A part the AI drafted stays marked as a draft until it is changed.
+
+A profile is never shared wider than its strictest source, so a `tlp` below that keeps the TLP of the source, and adding a source can raise it. A new profile without sources is TLP:AMBER. A call that would make a profile stricter than `API_MAX_TLP` is a `422`. An approved profile is a `409`: it is reopened on its page first. The elements, the timeline, the AI assessment, approving, publishing and delivering stay with the pages.
 
 ## Trying it out
 
@@ -142,6 +199,20 @@ curl -s -H "Authorization: $KEY" \
   | jq -r '.requests[] | "\(.der_id)  \(.title)"'
 ```
 
+Make a campaign profile from an event on Data collection, then send it for review once its summary is written:
+
+```sh
+curl -s -X POST "$ZSAZSA/api/v1/campaign-profiles" \
+     -H "Authorization: $KEY" -H "Content-Type: application/json" \
+     -d '{"title": "ARTEX against cloud tenants",
+          "sources": [{"event_uuid": "4d1f2c6e-0b7a-4c39-9f0e-2a6b3c8d5e71", "source_id": "scraper"}]}'
+
+curl -s -X PATCH "$ZSAZSA/api/v1/campaign-profiles/<uuid>" \
+     -H "Authorization: $KEY" -H "Content-Type: application/json" \
+     -d '{"executive_summary": "Phishing of cloud tenants.", "audience": ["SOC"],
+          "review_state": "pending-review"}'
+```
+
 Create a PIR and approve it, which makes it active:
 
 ```sh
@@ -156,6 +227,26 @@ curl -s -X POST "$ZSAZSA/api/v1/pirs/$PIR/triage" \
      -d '{"decision": "approved"}' | jq '{pir_id, status}'
 ```
 
+Create a stakeholder who gets the flash intel alerts once they are approved, then make it the owner of that PIR:
+
+```sh
+SH=$(curl -s -X POST "$ZSAZSA/api/v1/stakeholders" \
+     -H "Authorization: $KEY" -H "Content-Type: application/json" \
+     -d '{"name": "SOC lead", "stakeholder_type": "Internal", "role": "SOC",
+          "contacts": [{"type": "Email", "value": "soc@example.org"}],
+          "subscriptions": {"Flash intel alert": "after-approval"}}' | jq -r .uuid)
+
+curl -s -X PATCH "$ZSAZSA/api/v1/pirs/$PIR" \
+     -H "Authorization: $KEY" -H "Content-Type: application/json" \
+     -d "{\"owner_uuid\": \"$SH\"}" | jq '{pir_id, owner_name}'
+```
+
+Export the internal stakeholders:
+
+```sh
+curl -s -H "Authorization: $KEY" "$ZSAZSA/api/v1/stakeholders/markdown?type=Internal" > stakeholders.md
+```
+
 Export the PIRs, and import them in another zsazsa:
 
 ```sh
@@ -163,6 +254,23 @@ curl -s -H "Authorization: $KEY" "$ZSAZSA/api/v1/pirs/markdown" > pirs.md
 
 jq -Rs '{markdown: .}' pirs.md | curl -s -X POST "$OTHER_ZSAZSA/api/v1/pirs/markdown" \
      -H "Authorization: $OTHER_KEY" -H "Content-Type: application/json" -d @-
+```
+
+Read the newest approved flash intel alert:
+
+```sh
+FIA=$(curl -s -H "Authorization: $KEY" \
+     "$ZSAZSA/api/v1/flash-intel-alerts?review_state=approved&limit=1" | jq -r '.alerts[0].uuid')
+
+curl -s -H "Authorization: $KEY" "$ZSAZSA/api/v1/flash-intel-alerts/$FIA" \
+  | jq '{fia_id, title, tlp, action_required, actions_immediate}'
+```
+
+List the indicators of a campaign profile that are set for detection, with their type:
+
+```sh
+curl -s -H "Authorization: $KEY" "$ZSAZSA/api/v1/campaign-profiles/<uuid>" \
+  | jq -r '.indicators[] | select(.to_ids) | "\(.type)  \(.value)"'
 ```
 
 Create a request in Python, then send it for review:
